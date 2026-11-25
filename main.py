@@ -75,8 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--audio",
-        action="store_true",
-        help="Enable system/microphone audio capture if an audio device is available.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable Windows system audio capture (--audio / --no-audio).",
     )
     parser.add_argument(
         "--audio-device",
@@ -116,6 +117,7 @@ def build_app_config(
     args: argparse.Namespace,
     *,
     saved_settings: UserSettings | None = None,
+    default_capture_audio: bool = False,
 ) -> AppConfig:
     """Construct an :class:`AppConfig` from parsed CLI arguments and optional saved settings."""
     defaults = AppConfig()
@@ -144,12 +146,21 @@ def build_app_config(
             else defaults.output_dir
         )
     )
+    capture_audio = (
+        bool(args.audio)
+        if args.audio is not None
+        else (
+            bool(saved_settings.capture_audio)
+            if saved_settings is not None and saved_settings.capture_audio is not None
+            else bool(default_capture_audio)
+        )
+    )
 
     capture_cfg = CaptureConfig(
         temp_dir=args.temp_dir if args.temp_dir is not None else capture_defaults.temp_dir,
         hotkey=hotkey,
         fps=args.fps,
-        capture_audio=bool(args.audio),
+        capture_audio=capture_audio,
         audio_device=args.audio_device,
         prefer_hardware_encoder=not bool(args.cpu_only),
         monitor_index=monitor_index,
@@ -192,7 +203,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     saved_settings = None if args.headless_check else load_user_settings()
-    config = build_app_config(args, saved_settings=saved_settings)
+    config = build_app_config(
+        args,
+        saved_settings=saved_settings,
+        default_capture_audio=not bool(args.headless_check),
+    )
     configure_logging(verbose=bool(args.verbose), temp_dir=config.capture.temp_dir)
 
     if args.headless_check:

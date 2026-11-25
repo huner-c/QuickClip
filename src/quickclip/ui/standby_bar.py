@@ -109,19 +109,22 @@ QPushButton#quickClipButton {
     border-color: #14b8a6;
     color: #ffffff;
 }
-QCheckBox#startupCheckbox {
+QCheckBox#startupCheckbox, QCheckBox#systemAudioCheckbox {
     color: #cbd5e1;
     font-size: 12px;
     spacing: 8px;
 }
-QCheckBox#startupCheckbox::indicator {
+QCheckBox#startupCheckbox:disabled, QCheckBox#systemAudioCheckbox:disabled {
+    color: #64748b;
+}
+QCheckBox#startupCheckbox::indicator, QCheckBox#systemAudioCheckbox::indicator {
     width: 15px;
     height: 15px;
     border-radius: 4px;
     border: 1px solid #475569;
     background-color: #191d26;
 }
-QCheckBox#startupCheckbox::indicator:checked {
+QCheckBox#startupCheckbox::indicator:checked, QCheckBox#systemAudioCheckbox::indicator:checked {
     background-color: #2563eb;
     border-color: #3b82f6;
 }
@@ -316,6 +319,7 @@ class StandbyWindow(QMainWindow):
     hotkeyChanged = Signal(str)
     outputDirChanged = Signal(Path)
     captureModeChanged = Signal(bool)
+    systemAudioToggled = Signal(bool)
     startupToggled = Signal(bool)
     quitRequested = Signal()
 
@@ -475,6 +479,23 @@ class StandbyWindow(QMainWindow):
         mode_row.addWidget(self.region_mode_button, 1)
         card_layout.addLayout(mode_row)
 
+        # System audio recording toggle row.
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(6)
+
+        audio_caption = QLabel("Ses:", root)
+        audio_caption.setProperty("class", "metaKey")
+        audio_row.addWidget(audio_caption)
+
+        self.system_audio_checkbox = QCheckBox("Sistem Sesini Kaydet", root)
+        self.system_audio_checkbox.setObjectName("systemAudioCheckbox")
+        self.system_audio_checkbox.setToolTip(
+            "Masaüstü, oyun veya tarayıcı seslerini videoyla birlikte kaydet (WASAPI Loopback)"
+        )
+        self.system_audio_checkbox.toggled.connect(self.systemAudioToggled.emit)
+        audio_row.addWidget(self.system_audio_checkbox, 1)
+        card_layout.addLayout(audio_row)
+
         # Output directory row with folder picker button.
         output_row = QHBoxLayout()
         output_row.setSpacing(6)
@@ -631,6 +652,7 @@ class StandbyWindow(QMainWindow):
         self.change_output_dir_button.setEnabled(can_change_settings)
         self.fullscreen_mode_button.setEnabled(can_change_settings)
         self.region_mode_button.setEnabled(can_change_settings)
+        self.system_audio_checkbox.setEnabled(can_change_settings)
 
         # Tray visual feedback.
         if self._tray_icon is not None:
@@ -717,6 +739,16 @@ class StandbyWindow(QMainWindow):
     def is_region_mode(self) -> bool:
         """Return True when capture mode is set to interactive region selection."""
         return self._region_mode
+
+    @Slot(bool)
+    def set_system_audio_checked(self, enabled: bool) -> None:
+        """Sync the ``Sistem Sesini Kaydet`` checkbox without emitting ``systemAudioToggled``."""
+        with QSignalBlocker(self.system_audio_checkbox):
+            self.system_audio_checkbox.setChecked(bool(enabled))
+
+    def is_system_audio_checked(self) -> bool:
+        """Return whether ``Sistem Sesini Kaydet`` is currently checked."""
+        return self.system_audio_checkbox.isChecked()
 
     @Slot(bool)
     def set_region_mode(self, enabled: bool) -> None:

@@ -380,9 +380,20 @@ def test_user_settings_save_load_and_corrupt_fallback(tmp_path: Path) -> None:
         output_dir=str(tmp_path / "clips"),
         monitor_index=2,
         region_mode=True,
+        capture_audio=True,
     )
     assert save_user_settings(saved, cfg_path) is True
     assert load_user_settings(cfg_path) == saved
+
+    saved_muted = UserSettings(
+        hotkey="F9",
+        output_dir=str(tmp_path / "clips"),
+        monitor_index=1,
+        region_mode=False,
+        capture_audio=False,
+    )
+    assert save_user_settings(saved_muted, cfg_path) is True
+    assert load_user_settings(cfg_path) == saved_muted
 
     cfg_path.write_text("{not-valid-json", encoding="utf-8")
     assert load_user_settings(cfg_path) == UserSettings()

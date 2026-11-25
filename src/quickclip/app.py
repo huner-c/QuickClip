@@ -214,6 +214,8 @@ class QuickClipController(QObject):
         self._sync_startup_checkbox()
         if hasattr(self._standby, "set_region_mode"):
             self._standby.set_region_mode(self._region_mode)
+        if hasattr(self._standby, "set_system_audio_checked"):
+            self._standby.set_system_audio_checked(bool(self._config.capture.capture_audio))
         self.refresh_monitors()
         self._connect_signals()
         self._start_single_instance_server()
@@ -261,6 +263,8 @@ class QuickClipController(QObject):
             self._standby.outputDirChanged.connect(self.set_output_dir)
         if hasattr(self._standby, "captureModeChanged"):
             self._standby.captureModeChanged.connect(self.set_region_mode)
+        if hasattr(self._standby, "systemAudioToggled"):
+            self._standby.systemAudioToggled.connect(self.set_capture_audio)
         self._standby.startupToggled.connect(self._on_startup_toggled)
         self._standby.quitRequested.connect(self.shutdown)
 
@@ -325,6 +329,7 @@ class QuickClipController(QObject):
                 output_dir=str(self._config.output_dir),
                 monitor_index=self._config.capture.monitor_index,
                 region_mode=self._region_mode,
+                capture_audio=bool(self._config.capture.capture_audio),
             ),
             path=self._settings_path,
         )
@@ -423,6 +428,73 @@ class QuickClipController(QObject):
             if flag
             else f"Tam Ekran modu aktif — {self._config.capture.hotkey} ile anında kayıt hazır."
         )
+
+    @Slot(bool)
+    def set_capture_audio(self, enabled: bool) -> None:
+        """Toggle Windows system audio recording and re-arm Warm Standby off the UI thread."""
+        if self._shutting_down:
+            return
+        target = bool(enabled)
+        if (
+            self._warm_in_flight
+            or self._start_in_flight
+            or self._stop_in_flight
+            or self._capture_pending
+            or self._export_in_flight
+            or self._unhandled_capture_path is not None
+            or self._selecting_region
+            or self._capture_engine.state
+            in (CaptureState.WARMING, CaptureState.RECORDING, CaptureState.STOPPING)
+        ):
+            if hasattr(self._standby, "set_system_audio_checked"):
+                self._standby.set_system_audio_checked(bool(self._config.capture.capture_audio))
+            self._set_status("Kayıt veya işlem sürerken ses ayarı değiştirilemez.")
+            return
+
+        self._config.capture.capture_audio = target
+        if hasattr(self._standby, "set_system_audio_checked"):
+            self._standby.set_system_audio_checked(target)
+        self._save_settings()
+
+        if self._capture_engine.state == CaptureState.COLD:
+            self._set_status(
+                "Sistem sesi kaydı açıldı."
+                if target
+                else "Sistem sesi kaydı kapatıldı (sessiz)."
+            )
+            return
+
+        if (
+            target == bool(getattr(self._capture_engine, "has_audio", False))
+            and self._capture_engine.state == CaptureState.STANDBY
+        ):
+            return
+
+        self._warm_in_flight = True
+        self._set_ui_state(CaptureState.WARMING, "Kodlayıcı: Hazırlanıyor...")
+        self._set_status(
+            "Sistem sesi eklenerek kayıt motoru hazırlanıyor..."
+            if target
+            else "Sessiz kayıt için motor hazırlanıyor..."
+        )
+        self._executor.submit(self._worker_set_capture_audio, target)
+
+    def _worker_set_capture_audio(self, enabled: bool) -> None:
+        if self._shutting_down:
+            self._warmUpFailed.emit("Uygulama kapatılıyor.")
+            return
+        try:
+            if hasattr(self._capture_engine, "set_capture_audio"):
+                self._capture_engine.set_capture_audio(enabled, rewarm=True)
+            else:
+                self._config.capture.capture_audio = bool(enabled)
+                self._capture_engine.warm_up()
+        except Exception as exc:
+            self._warmUpFailed.emit(str(exc))
+            return
+        encoder = getattr(self._capture_engine, "encoder_used", None) or "h264"
+        backend = getattr(self._capture_engine, "grabber_backend", None) or ""
+        self._warmUpSucceeded.emit(encoder, backend)
 
     @Slot()
     def _on_monitor_refresh_requested(self) -> None:
@@ -640,12 +712,22 @@ class QuickClipController(QObject):
         self._warm_in_flight = False
         if self._shutting_down:
             return
+        has_audio = bool(getattr(self._capture_engine, "has_audio", False))
+        audio_tag = "Sesli" if has_audio else "Sessiz"
         detail = f"Kodlayıcı: {encoder} ({backend})" if backend else f"Kodlayıcı: {encoder}"
         size = getattr(self._capture_engine, "capture_size", None)
         if isinstance(size, tuple) and len(size) == 2 and size[0] > 0 and size[1] > 0:
             detail = f"{detail} • {size[0]}x{size[1]}"
+        detail = f"{detail} • {audio_tag}"
         self._set_ui_state(CaptureState.STANDBY, detail)
-        self._set_status(f"Hazır — {self._config.capture.hotkey} ile kayda başla")
+        if self._config.capture.capture_audio and not has_audio:
+            self._set_status(
+                f"Hazır (sistem ses cihazı bulunamadı, sessiz kayıt) — {self._config.capture.hotkey}"
+            )
+        else:
+            self._set_status(
+                f"Hazır ({audio_tag}) — {self._config.capture.hotkey} ile kayda başla"
+            )
 
     @Slot(str)
     def _on_warm_up_failed(self, error: str) -> None:

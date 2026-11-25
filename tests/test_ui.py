@@ -712,6 +712,43 @@ def test_hotkey_conversion_and_standby_settings_controls(qtbot, monkeypatch, tmp
     assert window.change_output_dir_button.isEnabled() is False
     assert window.region_mode_button.isEnabled() is False
     assert window.fullscreen_mode_button.isEnabled() is False
+    assert window.system_audio_checkbox.isEnabled() is False
+
+
+def test_standby_system_audio_checkbox_sync_toggle_and_gating(qtbot, monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: False))
+
+    window = StandbyWindow(hotkey="F9", output_dir=tmp_path)
+    qtbot.addWidget(window)
+
+    assert window.system_audio_checkbox.text() == "Sistem Sesini Kaydet"
+    assert window.is_system_audio_checked() is False
+
+    emitted: list[bool] = []
+    window.systemAudioToggled.connect(emitted.append)
+
+    # Programmatic sync must not emit systemAudioToggled.
+    window.set_system_audio_checked(True)
+    assert window.is_system_audio_checked() is True
+    window.set_system_audio_checked(False)
+    assert window.is_system_audio_checked() is False
+    assert emitted == []
+
+    # Interactive user clicks emit systemAudioToggled.
+    qtbot.mouseClick(window.system_audio_checkbox, Qt.MouseButton.LeftButton)
+    assert window.is_system_audio_checked() is True
+    assert emitted == [True]
+
+    qtbot.mouseClick(window.system_audio_checkbox, Qt.MouseButton.LeftButton)
+    assert window.is_system_audio_checked() is False
+    assert emitted == [True, False]
+
+    for blocked in (CaptureState.WARMING, CaptureState.RECORDING, CaptureState.STOPPING):
+        window.set_state(blocked)
+        assert window.system_audio_checkbox.isEnabled() is False
+
+    window.set_state(CaptureState.STANDBY)
+    assert window.system_audio_checkbox.isEnabled() is True
 
 
 def test_region_selector_overlay_dpi_conversion_drag_and_cancel(qtbot) -> None:

@@ -43,8 +43,14 @@ foreach ($RequiredFile in @($ExePath, $BundledFfmpeg, $BundledFfprobe, $BundledI
     }
 }
 
+$PortAudioPyd = Get-ChildItem -Path (Join-Path $RepoRoot "dist\QuickClip\_internal") -Filter "_portaudiowpatch*.pyd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $PortAudioPyd) {
+    throw "Expected bundled _portaudiowpatch*.pyd inside dist\QuickClip\_internal"
+}
+
 Write-Host "Build verified:"
-Write-Host "  EXE:     $ExePath"
-Write-Host "  FFmpeg:  $BundledFfmpeg"
-Write-Host "  FFprobe: $BundledFfprobe"
-Write-Host "  Icon:    $BundledIco"
+Write-Host "  EXE:       $ExePath"
+Write-Host "  FFmpeg:    $BundledFfmpeg"
+Write-Host "  FFprobe:   $BundledFfprobe"
+Write-Host "  Icon:      $BundledIco"
+Write-Host "  PortAudio: $($PortAudioPyd.FullName)"

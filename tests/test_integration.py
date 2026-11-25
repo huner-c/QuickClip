@@ -769,20 +769,31 @@ def test_hotkey_and_output_dir_change_with_rollback_and_persistence(tmp_path: Pa
             output_dir=str(new_out),
             monitor_index=config.capture.monitor_index,
             region_mode=True,
+            capture_audio=False,
         )
 
         # CLI build_app_config applies saved settings and honors explicit overrides.
         parser = build_parser()
-        from_saved = build_app_config(parser.parse_args([]), saved_settings=loaded)
+        from_saved = build_app_config(parser.parse_args([]), saved_settings=loaded, default_capture_audio=True)
         assert from_saved.capture.hotkey == "F8"
         assert from_saved.output_dir == new_out
+        assert from_saved.capture.capture_audio is False
 
         overridden = build_app_config(
-            parser.parse_args(["--hotkey", "F7", "--output-dir", str(initial_out)]),
+            parser.parse_args(["--hotkey", "F7", "--output-dir", str(initial_out), "--audio"]),
             saved_settings=loaded,
+            default_capture_audio=False,
         )
         assert overridden.capture.hotkey == "F7"
         assert overridden.output_dir == initial_out
+        assert overridden.capture.capture_audio is True
+
+        muted_override = build_app_config(
+            parser.parse_args(["--no-audio"]),
+            saved_settings=UserSettings(capture_audio=True),
+            default_capture_audio=True,
+        )
+        assert muted_override.capture.capture_audio is False
     finally:
         controller.shutdown()
 
@@ -906,5 +917,101 @@ def test_region_selection_capture_and_cancel_end_to_end(qtbot, tmp_path: Path) -
             timeout=15000,
         )
         assert config.capture.capture_region is None
+    finally:
+        controller.shutdown()
+
+
+def test_system_audio_toggle_rewarms_records_and_exports_with_audio(qtbot, tmp_path: Path) -> None:
+    from quickclip.capture import probe_system_audio_loopback
+
+    if probe_system_audio_loopback() is None:
+        pytest.skip("No Windows WASAPI loopback endpoint available on this host.")
+
+    settings_file = tmp_path / "settings.json"
+    out_dir = tmp_path / "exports"
+    config = AppConfig(
+        capture=CaptureConfig(
+            temp_dir=tmp_path / "temp",
+            fps=30,
+            keyframe_interval_sec=0.5,
+            capture_audio=False,
+            prefer_hardware_encoder=False,
+        ),
+        output_dir=out_dir,
+    )
+    controller = QuickClipController(
+        config=config,
+        hotkey_listener=_StubHotkeyListener(),
+        grabber_factory=lambda _cfg: _SyntheticGrabber(width=320, height=180),
+        enable_tray=False,
+        auto_close_ms=0,
+        quit_on_exit=False,
+        settings_path=settings_file,
+        persist_settings=True,
+    )
+    captures: list[CaptureResult] = []
+    exports: list[TrimResult] = []
+    controller.captureFinished.connect(captures.append)
+    controller.exportFinished.connect(exports.append)
+
+    try:
+        controller.start(show_standby=True)
+        qtbot.waitUntil(
+            lambda: controller.capture_engine.state == CaptureState.STANDBY
+            and controller.standby_window.state == CaptureState.STANDBY,
+            timeout=15000,
+        )
+        assert controller.standby_window.is_system_audio_checked() is False
+        assert controller.capture_engine.has_audio is False
+        assert "Sessiz" in controller.standby_window.encoder_label.text()
+
+        # Enable system audio via the StandbyWindow checkbox -> persists & re-arms STANDBY.
+        controller.standby_window.system_audio_checkbox.setChecked(True)
+        qtbot.waitUntil(
+            lambda: controller.capture_engine.state == CaptureState.STANDBY
+            and controller.capture_engine.has_audio is True
+            and "Sesli" in controller.standby_window.encoder_label.text(),
+            timeout=15000,
+        )
+        assert config.capture.capture_audio is True
+        assert load_user_settings(settings_file).capture_audio is True
+
+        # Record 1.2s with system audio enabled and direct-save MP4.
+        controller.start_quick_clip(1.2)
+        qtbot.waitUntil(lambda: len(captures) == 1, timeout=15000)
+
+        cap_res = captures[0]
+        assert cap_res.is_valid is True
+        assert cap_res.has_audio is True
+
+        trimmer = controller.trimmer_window
+        assert trimmer is not None
+        assert "Sesli" in trimmer.info_label.text()
+        assert trimmer._audio_output.isMuted() is False
+
+        trimmer.direct_save_button.click()
+        qtbot.waitUntil(lambda: len(exports) == 1, timeout=15000)
+        trim_res = exports[0]
+        assert trim_res.success is True and trim_res.output_path is not None
+
+        probed = _probe_mp4(trim_res.output_path)
+        streams = probed["streams"]
+        assert any(s["codec_type"] == "video" and s["codec_name"] == "h264" for s in streams)
+        assert any(s["codec_type"] == "audio" and s["codec_name"] == "aac" for s in streams)
+
+        # Wait for re-arm, then toggle system audio back off.
+        qtbot.waitUntil(
+            lambda: controller.capture_engine.state == CaptureState.STANDBY,
+            timeout=15000,
+        )
+        controller.standby_window.system_audio_checkbox.setChecked(False)
+        qtbot.waitUntil(
+            lambda: controller.capture_engine.state == CaptureState.STANDBY
+            and controller.capture_engine.has_audio is False
+            and "Sessiz" in controller.standby_window.encoder_label.text(),
+            timeout=15000,
+        )
+        assert config.capture.capture_audio is False
+        assert load_user_settings(settings_file).capture_audio is False
     finally:
         controller.shutdown()

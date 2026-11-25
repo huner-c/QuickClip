@@ -19,6 +19,7 @@ class UserSettings:
     output_dir: str | None = None
     monitor_index: int | None = None
     region_mode: bool | None = None
+    capture_audio: bool | None = None
 
 
 def default_settings_path() -> Path:
@@ -48,6 +49,7 @@ def load_user_settings(path: Path | None = None) -> UserSettings:
     output_dir = raw.get("output_dir")
     monitor_index = raw.get("monitor_index")
     region_mode = raw.get("region_mode")
+    capture_audio = raw.get("capture_audio")
 
     parsed_hotkey = hotkey.strip() if isinstance(hotkey, str) and hotkey.strip() else None
     parsed_output = output_dir.strip() if isinstance(output_dir, str) and output_dir.strip() else None
@@ -57,12 +59,14 @@ def load_user_settings(path: Path | None = None) -> UserSettings:
         else None
     )
     parsed_region_mode = region_mode if isinstance(region_mode, bool) else None
+    parsed_capture_audio = capture_audio if isinstance(capture_audio, bool) else None
 
     return UserSettings(
         hotkey=parsed_hotkey,
         output_dir=parsed_output,
         monitor_index=parsed_monitor,
         region_mode=parsed_region_mode,
+        capture_audio=parsed_capture_audio,
     )
 
 
@@ -78,6 +82,8 @@ def save_user_settings(settings: UserSettings, path: Path | None = None) -> bool
         payload["monitor_index"] = int(settings.monitor_index)
     if settings.region_mode is not None:
         payload["region_mode"] = bool(settings.region_mode)
+    if settings.capture_audio is not None:
+        payload["capture_audio"] = bool(settings.capture_audio)
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)

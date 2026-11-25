@@ -43,9 +43,10 @@ QuickClip splits capture, UI preview/trimming, lossless export, and orchestratio
    - `MonitorInfo`, `CaptureConfig`, `CaptureResult` (with `.is_valid`), `TrimRequest` (with `.validate()`), `TrimResult`, `AppConfig`
    - Runtime-checkable protocols: `ICaptureEngine`, `IExporterService`, `IHotkeyListener`
 
-5. **Multi-Monitor, Region Selection & Settings (`StandbyWindow`, `RegionSelectorOverlay`, `settings.py`):**
+5. **Multi-Monitor, Region Selection, System Audio & Settings (`StandbyWindow`, `RegionSelectorOverlay`, `settings.py`):**
    - Enumerates connected displays (`Ekran 1`, `Ekran 2`, ...) and matches physical coordinates across `dxcam` and `mss`.
    - Switch between **Tam Ekran** (instant Warm Standby) and **Bölge Seç** (drag-select any area on screen after clicking Start Recording / hotkey, with DPI-aware coordinate scaling).
+   - Toggle **Sistem Sesini Kaydet** to capture Windows speaker/desktop audio alongside video via Windows WASAPI loopback (`pyaudiowpatch`, muxed as AAC 192 kbps in Warm Standby), or leave unchecked for silent video-only capture.
    - Change the global hotkey (**Değiştir**) and export output folder (**Klasör Seç**) directly from the standby bar; preferences persist automatically in `%LOCALAPPDATA%\QuickClip\settings.json`.
 
 ## Requirements & Setup
@@ -75,6 +76,7 @@ Useful CLI flags:
 .\.venv\Scripts\python.exe main.py --hotkey F9 --fps 60 --output-dir "$env:USERPROFILE\Videos\QuickClip"
 .\.venv\Scripts\python.exe main.py --auto-stop 5.0
 .\.venv\Scripts\python.exe main.py --cpu-only --audio
+.\.venv\Scripts\python.exe main.py --no-audio
 .\.venv\Scripts\python.exe main.py --headless-check
 ```
 

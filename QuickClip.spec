@@ -48,6 +48,8 @@ hiddenimports = [
     "mss.windows",
     "keyboard",
     "keyboard._winkeyboard",
+    "pyaudiowpatch",
+    "_portaudiowpatch",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",

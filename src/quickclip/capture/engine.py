@@ -13,7 +13,13 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
-from quickclip.capture.audio import resolve_audio_input
+from quickclip.capture.audio import (
+    LoopbackDeviceInfo,
+    SystemAudioLoopbackCapture,
+    Win32AudioNamedPipe,
+    probe_system_audio_loopback,
+    resolve_audio_input,
+)
 from quickclip.capture.monitors import resolve_monitor_rect
 from quickclip.contracts import CaptureConfig, CaptureRegion, CaptureResult, CaptureState
 from quickclip.paths import resolve_ffmpeg_path, resolve_ffprobe_path
@@ -518,18 +524,24 @@ class CaptureEngine:
         self._grabber_region: CaptureRegion | None = None
         self._warmed_monitor_index: int | None = None
         self._warmed_region: CaptureRegion | None = None
+        self._warmed_capture_audio: bool | None = None
         self._seed_frame: bytes | None = None
         self._capture_size: tuple[int, int] | None = None
         self._has_audio: bool = False
         self._audio_spec: str | None = None
+        self._loopback_device: LoopbackDeviceInfo | None = None
+        self._system_audio_pipe: Win32AudioNamedPipe | None = None
 
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr_lines: deque[str] = deque(maxlen=100)
         self._stderr_thread: threading.Thread | None = None
 
         self._capture_thread: threading.Thread | None = None
+        self._audio_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._first_frame_event = threading.Event()
+        self._first_audio_event = threading.Event()
+        self._first_audio_event.set()
         self._stop_done_event = threading.Event()
         self._warm_done_event = threading.Event()
         self._warm_done_event.set()
@@ -570,6 +582,13 @@ class CaptureEngine:
         return self._has_audio
 
     @property
+    def audio_source_name(self) -> str | None:
+        """Return the attached system loopback or DirectShow audio source name, if any."""
+        if self._loopback_device is not None:
+            return self._loopback_device.name
+        return self._audio_spec
+
+    @property
     def output_path(self) -> Path:
         """Return the raw temporary file path configured for this engine."""
         return self._config.temp_dir / self._config.temp_filename
@@ -608,6 +627,7 @@ class CaptureEngine:
                     and self._proc.poll() is None
                     and self._warmed_monitor_index == self._config.monitor_index
                     and self._warmed_region == self._config.capture_region
+                    and self._warmed_capture_audio == bool(self._config.capture_audio)
                     and not self._shutdown_requested.is_set()
                 ):
                     return
@@ -618,6 +638,7 @@ class CaptureEngine:
             self._state = CaptureState.WARMING
             self._warmed_monitor_index = None
             self._warmed_region = None
+            self._warmed_capture_audio = None
             self._shutdown_requested.clear()
             self._warm_done_event.clear()
             self._last_result = None
@@ -678,14 +699,48 @@ class CaptureEngine:
                 self._seed_frame = bytes(expected_len)
             self._capture_size = (width, height)
 
-            audio_spec = resolve_audio_input(
-                capture_audio=self._config.capture_audio,
-                audio_device=self._config.audio_device,
-                ffmpeg_path=self.resolved_ffmpeg_path,
-                validate=True,
-            )
+            audio_spec: str | None = None
+            loopback_device: LoopbackDeviceInfo | None = None
+            system_audio_pipe: Win32AudioNamedPipe | None = None
+            if self._config.capture_audio:
+                requested_dev = (
+                    self._config.audio_device.strip()
+                    if isinstance(self._config.audio_device, str)
+                    else ""
+                )
+                if requested_dev and requested_dev.lower() not in {
+                    "auto",
+                    "default",
+                    "system",
+                    "loopback",
+                }:
+                    audio_spec = resolve_audio_input(
+                        capture_audio=True,
+                        audio_device=self._config.audio_device,
+                        ffmpeg_path=self.resolved_ffmpeg_path,
+                        validate=True,
+                    )
+                else:
+                    loopback_device = probe_system_audio_loopback()
+                    if loopback_device is not None:
+                        try:
+                            system_audio_pipe = Win32AudioNamedPipe()
+                        except OSError as exc:
+                            logger.warning(
+                                "Failed creating audio named pipe (%s); falling back to video-only.",
+                                exc,
+                            )
+                            loopback_device = None
+                            system_audio_pipe = None
+                    else:
+                        logger.warning(
+                            "System audio loopback endpoint unavailable; falling back to video-only capture."
+                        )
+
             self._audio_spec = audio_spec
-            self._has_audio = audio_spec is not None
+            self._loopback_device = loopback_device
+            self._system_audio_pipe = system_audio_pipe
+            self._has_audio = audio_spec is not None or system_audio_pipe is not None
             self._check_not_shutting_down()
 
             self._config.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -694,6 +749,10 @@ class CaptureEngine:
                 height=height,
                 encoder=effective_encoder,
                 audio_spec=audio_spec,
+                loopback_device=loopback_device,
+                system_audio_pipe_name=(
+                    system_audio_pipe.name if system_audio_pipe is not None else None
+                ),
             )
 
             self._check_not_shutting_down()
@@ -730,6 +789,7 @@ class CaptureEngine:
                 self._check_not_shutting_down()
                 self._warmed_monitor_index = self._config.monitor_index
                 self._warmed_region = self._config.capture_region
+                self._warmed_capture_audio = bool(self._config.capture_audio)
                 self._state = CaptureState.STANDBY
         except _WarmupAbortedError:
             self._terminate_standby_process(remove_incomplete=True)
@@ -787,6 +847,19 @@ class CaptureEngine:
             )
             self._capture_thread = capture_thread
 
+            audio_thread: threading.Thread | None = None
+            if self._system_audio_pipe is not None and self._loopback_device is not None:
+                self._first_audio_event.clear()
+                audio_thread = threading.Thread(
+                    target=self._audio_loop,
+                    args=(entry_time, self._loopback_device, self._system_audio_pipe),
+                    name="QuickClip-AudioLoop",
+                    daemon=True,
+                )
+            else:
+                self._first_audio_event.set()
+            self._audio_thread = audio_thread
+
             timer: threading.Timer | None = None
             if auto_stop is not None and auto_stop > 0:
                 timer = threading.Timer(float(auto_stop), self._on_auto_stop_timer)
@@ -795,6 +868,8 @@ class CaptureEngine:
 
             self._state = CaptureState.RECORDING
             capture_thread.start()
+            if audio_thread is not None:
+                audio_thread.start()
             if timer is not None:
                 timer.start()
 
@@ -878,6 +953,37 @@ class CaptureEngine:
         if rewarm:
             self.warm_up()
 
+    def set_capture_audio(self, enabled: bool, *, rewarm: bool = False) -> None:
+        """Enable or disable Windows system audio capture and optionally re-arm Warm Standby."""
+        flag = bool(enabled)
+        needs_reset = False
+        with self._state_lock:
+            if self._state in (
+                CaptureState.WARMING,
+                CaptureState.RECORDING,
+                CaptureState.STOPPING,
+            ):
+                raise RuntimeError(
+                    f"Cannot change capture_audio while engine is in state {self._state.value}."
+                )
+            changed = bool(self._config.capture_audio) != flag
+            self._config.capture_audio = flag
+            if changed or (
+                self._state == CaptureState.STANDBY and self._warmed_capture_audio != flag
+            ):
+                needs_reset = True
+                self._warmed_capture_audio = None
+                if self._state == CaptureState.STANDBY:
+                    self._state = CaptureState.COLD
+
+        if needs_reset:
+            self._terminate_standby_process(remove_incomplete=True)
+
+        if rewarm:
+            self.warm_up()
+        """Stop the active recording cleanly and return capture metadata."""
+        return self._stop_internal(from_auto_stop=False)
+
     def stop_recording(self) -> CaptureResult:
         """Stop the active recording cleanly and return capture metadata."""
         return self._stop_internal(from_auto_stop=False)
@@ -888,11 +994,14 @@ class CaptureEngine:
             self._shutdown_requested.set()
             self._cancel_auto_stop_timer_locked()
             current_state = self._state
+            audio_pipe = self._system_audio_pipe
 
         if current_state == CaptureState.WARMING or not self._warm_done_event.is_set():
             self._warm_done_event.wait(timeout=15.0)
             self._terminate_standby_process(remove_incomplete=True)
         elif current_state in (CaptureState.RECORDING, CaptureState.STOPPING):
+            if audio_pipe is not None:
+                audio_pipe.cancel()
             self._stop_event.set()
             if current_state == CaptureState.RECORDING:
                 try:
@@ -911,6 +1020,7 @@ class CaptureEngine:
         with self._state_lock:
             self._warmed_monitor_index = None
             self._warmed_region = None
+            self._warmed_capture_audio = None
             self._state = CaptureState.COLD
 
     def _on_auto_stop_timer(self) -> None:
@@ -962,12 +1072,28 @@ class CaptureEngine:
 
         if not self._shutdown_requested.is_set():
             self._first_frame_event.wait(timeout=0.5)
+            if self._audio_thread is not None:
+                self._first_audio_event.wait(timeout=0.5)
 
         self._stop_event.set()
         capture_thread = self._capture_thread
         if capture_thread is not None and capture_thread is not threading.current_thread():
             capture_thread.join(timeout=5.0)
         self._capture_thread = None
+
+        audio_thread = self._audio_thread
+        if audio_thread is not None and audio_thread is not threading.current_thread():
+            audio_thread.join(timeout=2.0)
+            if audio_thread.is_alive() and self._system_audio_pipe is not None:
+                self._system_audio_pipe.cancel()
+                audio_thread.join(timeout=3.0)
+        self._audio_thread = None
+
+        audio_pipe = self._system_audio_pipe
+        self._system_audio_pipe = None
+        self._loopback_device = None
+        if audio_pipe is not None:
+            audio_pipe.close()
 
         proc = self._proc
         self._proc = None
@@ -1093,6 +1219,56 @@ class CaptureEngine:
             self._first_frame_event.set()
             grabber.cleanup_thread()
 
+    def _audio_loop(
+        self,
+        entry_time: float,
+        device: LoopbackDeviceInfo,
+        pipe: Win32AudioNamedPipe,
+    ) -> None:
+        del entry_time  # Anchored right as the pipe connects to FFmpeg input #1.
+        loopback = SystemAudioLoopbackCapture(device, chunk_ms=20)
+        loopback.start()
+        try:
+            if not pipe.connect(self._stop_event, timeout_sec=5.0):
+                return
+
+            loopback.trim_to_single_chunk()
+            loop_start = time.perf_counter()
+
+            first_chunk = loopback.pop_chunk()
+            if not pipe.write(first_chunk, self._stop_event):
+                return
+            self._first_audio_event.set()
+
+            chunk_duration = loopback.chunk_duration
+            chunk_index = 1
+            max_catchup = 4
+
+            while not self._stop_event.is_set():
+                target_time = loop_start + chunk_index * chunk_duration
+                remaining = target_time - time.perf_counter()
+                if remaining > 0:
+                    if self._stop_event.wait(timeout=remaining):
+                        break
+
+                now = time.perf_counter()
+                behind_chunks = int((now - target_time) / chunk_duration)
+                emit_count = 1 + min(max(0, behind_chunks), max_catchup)
+
+                for _ in range(emit_count):
+                    if self._stop_event.is_set():
+                        break
+                    chunk = loopback.pop_chunk()
+                    if not pipe.write(chunk, self._stop_event):
+                        return
+                    chunk_index += 1
+        except Exception as exc:
+            logger.debug("System audio capture loop terminated: %s", exc, exc_info=True)
+        finally:
+            self._first_audio_event.set()
+            loopback.stop()
+            pipe.close()
+
     @staticmethod
     def _safe_grab(
         grabber: ScreenGrabber,
@@ -1169,6 +1345,8 @@ class CaptureEngine:
         height: int,
         encoder: str,
         audio_spec: str | None,
+        loopback_device: LoopbackDeviceInfo | None = None,
+        system_audio_pipe_name: str | None = None,
     ) -> list[str]:
         fps = int(self._config.fps)
         gop = max(1, round(fps * self._config.keyframe_interval_sec))
@@ -1190,7 +1368,24 @@ class CaptureEngine:
             "-i",
             "pipe:0",
         ]
-        if audio_spec is not None:
+        has_loopback = loopback_device is not None and system_audio_pipe_name is not None
+        if has_loopback:
+            assert loopback_device is not None and system_audio_pipe_name is not None
+            cmd.extend(
+                [
+                    "-thread_queue_size",
+                    "512",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    str(loopback_device.sample_rate),
+                    "-ac",
+                    str(loopback_device.channels),
+                    "-i",
+                    system_audio_pipe_name,
+                ]
+            )
+        elif audio_spec is not None:
             cmd.extend(["-thread_queue_size", "512", "-f", "dshow", "-i", audio_spec])
 
         cmd.extend(build_encoder_args(encoder, gop=gop))
@@ -1198,7 +1393,13 @@ class CaptureEngine:
             cmd.extend(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
         cmd.extend(["-pix_fmt", "yuv420p"])
 
-        if audio_spec is not None:
+        if has_loopback:
+            assert loopback_device is not None
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+            if loopback_device.channels > 2:
+                cmd.extend(["-ac", "2"])
+            cmd.append("-shortest")
+        elif audio_spec is not None:
             cmd.extend(["-c:a", "aac", "-b:a", "128k", "-shortest"])
 
         cmd.extend(["-f", "matroska", str(self.output_path)])
@@ -1221,6 +1422,12 @@ class CaptureEngine:
                 pass
 
     def _terminate_standby_process(self, *, remove_incomplete: bool) -> None:
+        audio_pipe = self._system_audio_pipe
+        self._system_audio_pipe = None
+        self._loopback_device = None
+        if audio_pipe is not None:
+            audio_pipe.close()
+
         proc = self._proc
         self._proc = None
         if proc is not None:

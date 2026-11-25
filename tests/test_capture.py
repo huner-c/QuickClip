@@ -18,6 +18,9 @@ from quickclip.capture import (
     AudioDevice,
     CaptureEngine,
     HotkeyListener,
+    LoopbackDeviceInfo,
+    SystemAudioLoopbackCapture,
+    Win32AudioNamedPipe,
     build_encoder_args,
     clear_encoder_cache,
     list_audio_devices,
@@ -25,6 +28,7 @@ from quickclip.capture import (
     parse_dshow_audio_devices,
     parse_hotkey,
     probe_audio_device,
+    probe_system_audio_loopback,
     resolve_audio_input,
     resolve_monitor_rect,
 )
@@ -1077,6 +1081,126 @@ def test_capture_engine_set_capture_region_and_small_region_fallback(tmp_path: P
         assert tiny_res.is_valid
         assert tiny_res.width == 64
         assert tiny_res.height == 64
+    finally:
+        engine.shutdown()
+        clear_encoder_cache()
+
+
+def test_system_audio_loopback_probe_buffer_and_named_pipe_cancel() -> None:
+    # Real probe must never raise and returns either None or valid LoopbackDeviceInfo.
+    probed = probe_system_audio_loopback()
+    if probed is not None:
+        assert isinstance(probed, LoopbackDeviceInfo)
+        assert probed.sample_rate >= 8000
+        assert probed.channels >= 1
+        assert probed.name
+
+    # When PyAudio raises/missing, probe_system_audio_loopback returns None cleanly.
+    with patch.dict(sys.modules, {"pyaudiowpatch": None}):
+        assert probe_system_audio_loopback() is None
+
+    # Silence padding & frame-aligned overflow trimming.
+    dev = LoopbackDeviceInfo(index=0, name="Loop", sample_rate=48000, channels=2)
+    cap = SystemAudioLoopbackCapture(dev, chunk_ms=20)
+    assert cap.chunk_bytes == 960 * 4
+    silent = cap.pop_chunk()
+    assert len(silent) == cap.chunk_bytes
+    assert silent == b"\x00" * cap.chunk_bytes
+
+    cap._buffer.extend(b"\x11\x22\x33\x44" * 100)
+    partial = cap.pop_chunk()
+    assert len(partial) == cap.chunk_bytes
+    assert partial[:400] == b"\x11\x22\x33\x44" * 100
+    assert partial[400:] == b"\x00" * (cap.chunk_bytes - 400)
+
+    # Win32 overlapped named pipe connect cancels cleanly without deadlocking.
+    pipe = Win32AudioNamedPipe()
+    stop_event = threading.Event()
+    connect_results: list[bool] = []
+
+    def _wait_connect() -> None:
+        connect_results.append(pipe.connect(stop_event, timeout_sec=5.0))
+
+    t = threading.Thread(target=_wait_connect, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    t0 = time.perf_counter()
+    stop_event.set()
+    pipe.close()
+    t.join(timeout=2.0)
+    elapsed = time.perf_counter() - t0
+    assert not t.is_alive()
+    assert elapsed < 1.0
+    assert connect_results == [False]
+
+
+def test_capture_engine_system_audio_loopback_toggle_and_missing_fallback(tmp_path: Path) -> None:
+    clear_encoder_cache()
+    loopback = probe_system_audio_loopback()
+    if loopback is None:
+        pytest.skip("No Windows WASAPI loopback endpoint available on this host.")
+
+    cfg = CaptureConfig(
+        temp_dir=tmp_path,
+        temp_filename="temp_raw_sys_audio.mkv",
+        fps=30,
+        capture_audio=True,
+        prefer_hardware_encoder=False,
+        keyframe_interval_sec=0.5,
+    )
+    engine = CaptureEngine(cfg, grabber_factory=lambda _c: _SyntheticGrabber(320, 240))
+    try:
+        # 1. Warm up with WASAPI loopback system audio enabled.
+        engine.warm_up()
+        assert engine.state == CaptureState.STANDBY
+        assert engine.has_audio is True
+        assert engine.audio_source_name == loopback.name
+
+        engine.start_recording()
+        assert engine.state == CaptureState.RECORDING
+        with pytest.raises(RuntimeError, match="capture_audio"):
+            engine.set_capture_audio(False)
+        time.sleep(1.1)
+        res_audio = engine.stop_recording()
+        assert res_audio.is_valid, f"System audio capture failed: {res_audio}"
+        assert res_audio.has_audio is True
+
+        probe_json = json.loads(
+            subprocess.check_output(
+                [
+                    engine.resolved_ffprobe_path,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name",
+                    "-of",
+                    "json",
+                    str(res_audio.raw_file_path),
+                ],
+                text=True,
+            )
+        )
+        streams = probe_json["streams"]
+        assert any(s["codec_type"] == "video" and s["codec_name"] == "h264" for s in streams)
+        assert any(s["codec_type"] == "audio" and s["codec_name"] == "aac" for s in streams)
+
+        # 2. Switch to muted capture and verify video-only recording.
+        engine.set_capture_audio(False, rewarm=True)
+        assert engine.state == CaptureState.STANDBY
+        assert engine.has_audio is False
+        assert cfg.capture_audio is False
+
+        engine.start_recording()
+        time.sleep(0.7)
+        res_muted = engine.stop_recording()
+        assert res_muted.is_valid
+        assert res_muted.has_audio is False
+
+        # 3. Missing loopback endpoint degrades gracefully to video-only when audio requested.
+        with patch("quickclip.capture.engine.probe_system_audio_loopback", return_value=None):
+            engine.set_capture_audio(True, rewarm=True)
+            assert engine.state == CaptureState.STANDBY
+            assert engine.has_audio is False
     finally:
         engine.shutdown()
         clear_encoder_cache()
