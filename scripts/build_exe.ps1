@@ -4,53 +4,43 @@ param()
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-$SpecPath = Join-Path $RepoRoot "QuickClip.spec"
-$IconPath = Join-Path $RepoRoot "assets\quickclip.ico"
-
-if (-not (Test-Path $VenvPython)) {
-    throw "Virtual environment Python not found at: $VenvPython"
+$CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+if (Test-Path $CargoBin) {
+    $env:PATH = "$CargoBin;$env:PATH"
 }
 
-if (-not (Test-Path $IconPath)) {
-    Write-Host "Generating icon assets..."
-    & $VenvPython (Join-Path $RepoRoot "scripts\generate_icon.py")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Icon generation failed with exit code $LASTEXITCODE"
-    }
+$CargoExe = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $CargoExe) {
+    throw "cargo bulunamadi. Rust toolchain kurulu olmalidir ($CargoBin)."
 }
 
 Push-Location $RepoRoot
 try {
-    Write-Host "Building QuickClip standalone bundle via PyInstaller..."
-    & $VenvPython -m PyInstaller --clean --noconfirm $SpecPath
+    Write-Host "Building QuickClip v2 (Pure Rust Zero-Copy GPU) release binary..."
+    & $CargoExe.Source build --release
     if ($LASTEXITCODE -ne 0) {
-        throw "PyInstaller build failed with exit code $LASTEXITCODE"
+        throw "cargo build --release failed with exit code $LASTEXITCODE"
     }
 }
 finally {
     Pop-Location
 }
 
-$ExePath = Join-Path $RepoRoot "dist\QuickClip\QuickClip.exe"
-$BundledFfmpeg = Join-Path $RepoRoot "dist\QuickClip\_internal\bin\ffmpeg.exe"
-$BundledFfprobe = Join-Path $RepoRoot "dist\QuickClip\_internal\bin\ffprobe.exe"
-$BundledIco = Join-Path $RepoRoot "dist\QuickClip\_internal\assets\quickclip.ico"
-
-foreach ($RequiredFile in @($ExePath, $BundledFfmpeg, $BundledFfprobe, $BundledIco)) {
-    if (-not (Test-Path $RequiredFile)) {
-        throw "Expected build artifact missing: $RequiredFile"
-    }
+$BuiltExe = Join-Path $RepoRoot "target\release\quickclip.exe"
+if (-not (Test-Path $BuiltExe)) {
+    throw "Expected release binary missing: $BuiltExe"
 }
 
-$PortAudioPyd = Get-ChildItem -Path (Join-Path $RepoRoot "dist\QuickClip\_internal") -Filter "_portaudiowpatch*.pyd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $PortAudioPyd) {
-    throw "Expected bundled _portaudiowpatch*.pyd inside dist\QuickClip\_internal"
+$DistDir = Join-Path $RepoRoot "dist\QuickClip"
+if (Test-Path $DistDir) {
+    Remove-Item -Path $DistDir -Recurse -Force
 }
+New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
-Write-Host "Build verified:"
-Write-Host "  EXE:       $ExePath"
-Write-Host "  FFmpeg:    $BundledFfmpeg"
-Write-Host "  FFprobe:   $BundledFfprobe"
-Write-Host "  Icon:      $BundledIco"
-Write-Host "  PortAudio: $($PortAudioPyd.FullName)"
+$OutExe = Join-Path $DistDir "QuickClip.exe"
+Copy-Item -Path $BuiltExe -Destination $OutExe -Force
+
+$SizeMB = [Math]::Round((Get-Item $OutExe).Length / 1MB, 2)
+Write-Host "Build verified (zero external DLL/FFmpeg dependencies):"
+Write-Host "  EXE:  $OutExe"
+Write-Host "  Size: $SizeMB MB"

@@ -34,7 +34,7 @@ try {
         $Shortcut.TargetPath = $ResolvedTarget
         $Shortcut.WorkingDirectory = $WorkingDir
         $Shortcut.IconLocation = "$ResolvedTarget,0"
-        $Shortcut.Description = "QuickClip — Instant Screen Recorder & Trimmer"
+        $Shortcut.Description = "QuickClip — Zero-Copy GPU Recorder & Replay Buffer"
         $Shortcut.Save()
         Write-Host "Created shortcut: $LnkPath -> $ResolvedTarget"
     }
