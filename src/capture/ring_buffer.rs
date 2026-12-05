@@ -204,8 +204,8 @@ impl ReplayRingBuffer {
         let first_kf_idx = self.video_packets.iter().position(|p| p.is_keyframe)?;
         let base_pts = self.video_packets[first_kf_idx].pts_100ns;
         let last_vid = self.video_packets.back()?;
-        let duration_sec = ((last_vid.pts_100ns + last_vid.duration_100ns - base_pts).max(0) as f64)
-            / 10_000_000.0;
+        let last_vid_end = last_vid.pts_100ns + last_vid.duration_100ns;
+        let duration_sec = ((last_vid_end - base_pts).max(0) as f64) / 10_000_000.0;
         if duration_sec <= 0.05 {
             return None;
         }
@@ -220,7 +220,7 @@ impl ReplayRingBuffer {
 
         let mut audio_packets: Vec<EncodedAudioPacket> = Vec::with_capacity(self.audio_packets.len());
         for a in &self.audio_packets {
-            if a.pts_100ns >= base_pts {
+            if a.pts_100ns >= base_pts && a.pts_100ns <= last_vid_end + 1_000_000 {
                 let mut copy = a.clone();
                 copy.pts_100ns -= base_pts;
                 audio_packets.push(copy);

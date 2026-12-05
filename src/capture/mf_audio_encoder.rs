@@ -202,8 +202,8 @@ impl MfAacEncoder {
             }];
             let mut status: u32 = 0;
             let res = self.mft.ProcessOutput(0, &mut out_data, &mut status);
-            let _ = std::mem::ManuallyDrop::into_inner(out_data[0].pSample.clone());
-            let _ = std::mem::ManuallyDrop::into_inner(out_data[0].pEvents.clone());
+            let _ = std::mem::ManuallyDrop::take(&mut out_data[0].pSample);
+            let _ = std::mem::ManuallyDrop::take(&mut out_data[0].pEvents);
 
             match res {
                 Ok(()) => {

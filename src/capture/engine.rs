@@ -1020,4 +1020,229 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn strip_sps_pps_nals(data: &[u8]) -> Vec<u8> {
+        let mut nals = Vec::new();
+        let mut i = 0usize;
+        let mut cur_start: Option<usize> = None;
+        while i + 2 < data.len() {
+            let sc_len = if i + 3 < data.len()
+                && data[i] == 0
+                && data[i + 1] == 0
+                && data[i + 2] == 0
+                && data[i + 3] == 1
+            {
+                4
+            } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                3
+            } else {
+                i += 1;
+                continue;
+            };
+            if let Some(prev) = cur_start {
+                nals.push((prev, i));
+            }
+            cur_start = Some(i);
+            i += sc_len;
+        }
+        if let Some(prev) = cur_start {
+            nals.push((prev, data.len()));
+        }
+
+        let mut stripped = Vec::with_capacity(data.len());
+        for (s, e) in nals {
+            let hdr_off = if s + 3 < e && data[s + 2] == 0 && data[s + 3] == 1 {
+                s + 4
+            } else {
+                s + 3
+            };
+            if hdr_off < e {
+                let nal_type = data[hdr_off] & 0x1F;
+                if nal_type != 7 && nal_type != 8 {
+                    stripped.extend_from_slice(&data[s..e]);
+                }
+            }
+        }
+        stripped
+    }
+
+    #[test]
+    fn replay_30s_60fps_interleaved_mp4_and_video_only_decode_cleanly() {
+        use crate::capture::ring_buffer::ReplaySnapshot;
+
+        let dir = std::env::temp_dir().join(format!("qc_30s_replay_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _guard = ComMfGuard::enter().expect("COM/MF init");
+        let mon = crate::system::monitors::enumerate_monitors()
+            .into_iter()
+            .next()
+            .expect("En az bir monitör bulunmalı");
+
+        let fps = 60u32;
+        let bitrate_bps = 12_000_000u32;
+        let frame_dur_100ns = 10_000_000i64 / fps as i64;
+
+        let mut pipeline = GpuPipeline::new(&mon, None, fps).expect("GpuPipeline");
+        let mut video_enc = MfH264Encoder::new(&pipeline, fps, bitrate_bps).expect("MfH264Encoder");
+        let mut audio_enc = MfAacEncoder::new(192_000).expect("MfAacEncoder");
+        let mut pat = SyntheticGpuPattern::new(&pipeline.device, pipeline.src_width, pipeline.src_height)
+            .expect("SyntheticGpuPattern");
+
+        let mut raw_video: Vec<EncodedVideoPacket> = Vec::new();
+        for idx in 0..130u32 {
+            pat.draw_into(&pipeline.context, &pipeline.bgra_tex, idx).unwrap();
+            let nv12 = pipeline.convert_bgra_to_nv12(idx).unwrap();
+            let pts = (idx as i64) * frame_dur_100ns;
+            let pkts = video_enc
+                .encode_nv12_texture(&mut pipeline, &nv12, pts, frame_dur_100ns)
+                .unwrap();
+            raw_video.extend(pkts);
+        }
+        raw_video.extend(video_enc.drain());
+
+        let mut raw_audio: Vec<EncodedAudioPacket> = Vec::new();
+        let pcm_silence = vec![0u8; 3840];
+        for ci in 0..110i64 {
+            let pts = ci * 200_000;
+            let apkts = audio_enc.encode_pcm(&pcm_silence, pts, 200_000).unwrap();
+            raw_audio.extend(apkts);
+        }
+        raw_audio.extend(audio_enc.drain());
+        assert!(!raw_audio.is_empty(), "AAC ses paketleri üretilemedi");
+        assert!(!video_enc.sps_pps.is_empty(), "SPS/PPS çıkarılamadı");
+
+        let kf_indices: Vec<usize> = raw_video
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| if p.is_keyframe { Some(i) } else { None })
+            .collect();
+        assert!(
+            kf_indices.len() >= 2,
+            "130 kare içinde en az 2 keyframe bekleniyordu, bulunan: {}",
+            kf_indices.len()
+        );
+
+        let gop_start = kf_indices[1];
+        let gop_end = kf_indices.get(2).copied().unwrap_or(raw_video.len());
+        let gop = &raw_video[gop_start..gop_end];
+        assert!(!gop.is_empty() && gop[0].is_keyframe);
+
+        let mut video_30s: Vec<EncodedVideoPacket> = Vec::with_capacity(1800);
+        for i in 0..1800usize {
+            let src = &gop[i % gop.len()];
+            video_30s.push(EncodedVideoPacket {
+                data: src.data.clone(),
+                pts_100ns: (i as i64) * frame_dur_100ns,
+                duration_100ns: frame_dur_100ns,
+                is_keyframe: src.is_keyframe,
+            });
+        }
+        let stripped = strip_sps_pps_nals(&video_30s[0].data);
+        assert!(!stripped.is_empty(), "İlk IDR karede slice NAL bulunamadı");
+        video_30s[0].data = stripped;
+
+        let mut audio_30s: Vec<EncodedAudioPacket> = Vec::new();
+        let mut a_pts: i64 = 0;
+        let mut ai = 0usize;
+        while a_pts < 300_000_000 {
+            let src = &raw_audio[ai % raw_audio.len()];
+            let dur = src.duration_100ns.max(213_333);
+            audio_30s.push(EncodedAudioPacket {
+                data: src.data.clone(),
+                pts_100ns: a_pts,
+                duration_100ns: dur,
+            });
+            a_pts += dur;
+            ai += 1;
+        }
+
+        let snap_30s = ReplaySnapshot {
+            width: pipeline.out_width,
+            height: pipeline.out_height,
+            fps,
+            bitrate_bps,
+            sps_pps: video_enc.sps_pps.clone(),
+            audio_asc: Some(audio_enc.audio_specific_config().to_vec()),
+            video_packets: video_30s,
+            audio_packets: audio_30s,
+            duration_sec: 30.0,
+        };
+
+        let mp4_30s = dir.join("replay_30s_60fps.mp4");
+        write_snapshot_mp4(&mp4_30s, &snap_30s).expect("30s 60fps replay MP4 yazılamadı");
+        let len_30s = std::fs::metadata(&mp4_30s).unwrap().len();
+        assert!(len_30s > 100_000, "30s MP4 beklenenden küçük: {len_30s} bayt");
+
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains("._tmp_"), "Temizlenmemiş geçici dosya kaldı: {name}");
+        }
+
+        if let Ok(out) = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name,width,height",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                &mp4_30s.to_string_lossy(),
+            ])
+            .output()
+        {
+            assert!(out.status.success(), "ffprobe 30s MP4 başarısız");
+            let s = String::from_utf8_lossy(&out.stdout);
+            println!("ffprobe 30s 60fps MP4 ({len_30s} bytes): {s}");
+            assert!(s.contains("\"codec_name\": \"h264\""));
+            assert!(s.contains("\"codec_name\": \"aac\""));
+            let dur_val: f64 = s
+                .lines()
+                .find_map(|l| {
+                    let t = l.trim();
+                    t.strip_prefix("\"duration\": \"")
+                        .and_then(|rest| rest.trim_end_matches('"').parse::<f64>().ok())
+                })
+                .expect("ffprobe duration alanı okunamadı");
+            assert!(dur_val >= 28.0, "30s MP4 süresi kısa: {dur_val}");
+        }
+
+        if let Ok(dec) = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i", &mp4_30s.to_string_lossy(), "-f", "null", "-"])
+            .output()
+        {
+            let err = String::from_utf8_lossy(&dec.stderr);
+            assert!(dec.status.success(), "ffmpeg 30s MP4 decode başarısız: {err}");
+            assert!(err.trim().is_empty(), "ffmpeg 30s MP4 decode hatası: {err}");
+        }
+
+        let snap_video_only = ReplaySnapshot {
+            width: snap_30s.width,
+            height: snap_30s.height,
+            fps: snap_30s.fps,
+            bitrate_bps: snap_30s.bitrate_bps,
+            sps_pps: snap_30s.sps_pps.clone(),
+            audio_asc: snap_30s.audio_asc.clone(),
+            video_packets: snap_30s.video_packets[..120].to_vec(),
+            audio_packets: Vec::new(),
+            duration_sec: 2.0,
+        };
+        let mp4_vo = dir.join("replay_video_only.mp4");
+        write_snapshot_mp4(&mp4_vo, &snap_video_only).expect("Video-only replay MP4 yazılamadı");
+        assert!(std::fs::metadata(&mp4_vo).unwrap().len() > 10_000);
+
+        if let Ok(dec) = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i", &mp4_vo.to_string_lossy(), "-f", "null", "-"])
+            .output()
+        {
+            let err = String::from_utf8_lossy(&dec.stderr);
+            assert!(dec.status.success(), "ffmpeg video-only decode başarısız: {err}");
+            assert!(err.trim().is_empty(), "ffmpeg video-only decode hatası: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

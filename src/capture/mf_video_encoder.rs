@@ -10,8 +10,9 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete, METransformHaveOutput,
     METransformNeedInput, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVLowLatencyMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, MFT_CATEGORY_VIDEO_ENCODER,
+    MFVideoInterlace_Progressive, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
@@ -33,6 +34,7 @@ pub struct MfH264Encoder {
     mft_provides_samples: bool,
     out_buf_size: u32,
     pending_need_input: usize,
+    frames_since_keyframe: u32,
     pub encoder_name: String,
     pub is_hardware: bool,
     pub sps_pps: Vec<u8>,
@@ -236,6 +238,11 @@ impl MfH264Encoder {
         mft.SetInputType(0, &in_type, 0)
             .map_err(|e| format!("{friendly_name} NV12 giriş tipi ayarlanamadı: {e}"))?;
 
+        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps.max(1)));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+        }
+
         let sps_pps = read_sequence_header(&mft).unwrap_or_default();
 
         let out_info: MFT_OUTPUT_STREAM_INFO = mft
@@ -267,6 +274,7 @@ impl MfH264Encoder {
             mft_provides_samples,
             out_buf_size,
             pending_need_input: 0,
+            frames_since_keyframe: 0,
             encoder_name: friendly_name,
             is_hardware,
             sps_pps,
@@ -313,11 +321,22 @@ impl MfH264Encoder {
             sample.SetSampleTime(pts_100ns).map_err(|e| format!("{e}"))?;
             sample.SetSampleDuration(dur_100ns).map_err(|e| format!("{e}"))?;
 
-            if self.is_async {
-                self.feed_and_drain_async(&sample)
-            } else {
-                self.feed_and_drain_sync(&sample)
+            if self.frames_since_keyframe >= self.fps.max(1) * 2 {
+                if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+                }
             }
+
+            let pkts = if self.is_async {
+                self.feed_and_drain_async(&sample)?
+            } else {
+                self.feed_and_drain_sync(&sample)?
+            };
+            self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
+            if pkts.iter().any(|p| p.is_keyframe) {
+                self.frames_since_keyframe = 0;
+            }
+            Ok(pkts)
         }
     }
 
