@@ -4,11 +4,12 @@ use std::thread::{self, JoinHandle};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, TranslateMessage,
-    UnregisterClassW, MSG, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WNDCLASSEXW, WS_OVERLAPPED,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
+    TranslateMessage, UnregisterClassW, MSG, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const MUTEX_NAME: &str = "Local\\QuickClipV2SingleInstanceMutex";
@@ -56,6 +57,7 @@ unsafe extern "system" fn activate_wnd_proc(
 pub struct SingleInstanceGuard {
     mutex_handle: HANDLE,
     hwnd_raw: usize,
+    thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -94,10 +96,11 @@ impl SingleInstanceGuard {
                 });
             }
 
-            let (tx, rx) = std::sync::mpsc::channel::<usize>();
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, u32)>();
             let join = thread::Builder::new()
                 .name("QuickClip-SingleInstance".into())
                 .spawn(move || {
+                    let tid = GetCurrentThreadId();
                     let hinstance = GetModuleHandleW(None).unwrap_or_default();
                     let class_str = HSTRING::from(WINDOW_CLASS);
                     let wc = WNDCLASSEXW {
@@ -126,22 +129,25 @@ impl SingleInstanceGuard {
                     )
                     .unwrap_or_default();
 
-                    let _ = tx.send(hwnd.0 as usize);
+                    let _ = tx.send((hwnd.0 as usize, tid));
 
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                    if !hwnd.is_invalid() {
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
                     }
                     let _ = UnregisterClassW(PCWSTR(class_str.as_ptr()), hinstance);
                 })
                 .map_err(|e| format!("Tek örnek dinleyici başlatılamadı: {e}"))?;
 
-            let hwnd_raw = rx.recv().unwrap_or(0);
+            let (hwnd_raw, thread_id) = rx.recv().unwrap_or((0, 0));
 
             Ok(Some(Self {
                 mutex_handle: handle,
                 hwnd_raw,
+                thread_id,
                 thread: Some(join),
             }))
         }
@@ -151,9 +157,13 @@ impl SingleInstanceGuard {
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         unsafe {
+            let mut posted_stop = false;
             if self.hwnd_raw != 0 {
                 let hwnd = HWND(self.hwnd_raw as *mut _);
-                let _ = PostMessageW(hwnd, WM_STOP_LISTENER, WPARAM(0), LPARAM(0));
+                posted_stop = PostMessageW(hwnd, WM_STOP_LISTENER, WPARAM(0), LPARAM(0)).is_ok();
+            }
+            if !posted_stop && self.thread_id != 0 {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
             if let Some(join) = self.thread.take() {
                 let _ = join.join();
@@ -167,5 +177,48 @@ impl Drop for SingleInstanceGuard {
                 let _ = CloseHandle(self.mutex_handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn single_instance_acquire_signal_and_clean_drop() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        let guard = SingleInstanceGuard::acquire(
+            Arc::clone(&flag),
+            Arc::new(move || {
+                woke_cb.store(true, Ordering::SeqCst);
+            }),
+        )
+        .expect("First acquire failed")
+        .expect("First acquire should return Some(guard)");
+
+        let second = SingleInstanceGuard::acquire(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|| {}),
+        )
+        .expect("Second acquire failed");
+        assert!(second.is_none(), "Second acquire should return None");
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !flag.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(flag.load(Ordering::SeqCst), "activate_flag was not signaled within 500ms");
+        assert!(woke.load(Ordering::SeqCst), "wake_cb was not called");
+
+        drop(guard);
+
+        let third_flag = Arc::new(AtomicBool::new(false));
+        let third = SingleInstanceGuard::acquire(third_flag, Arc::new(|| {}))
+            .expect("Third acquire failed")
+            .expect("Third acquire after drop should succeed");
+        drop(third);
     }
 }

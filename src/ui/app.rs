@@ -19,8 +19,13 @@ use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImg, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumThreadWindows, GetWindowTextW, IsWindow, PostMessageW, SetForegroundWindow,
+    ShowWindowAsync, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE,
+};
 
 static TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/quickclip.png");
 
@@ -54,6 +59,7 @@ struct SharedAppState {
     quitting: bool,
     window_visible: bool,
     show_window_requested: bool,
+    main_hwnd: usize,
     custom_duration_input: String,
     egui_ctx: Option<egui::Context>,
 }
@@ -163,6 +169,18 @@ impl SharedAppState {
         Ok(())
     }
 
+    fn show_main_window(&mut self) -> usize {
+        self.show_window_requested = true;
+        self.window_visible = true;
+        if let Some(ref ctx) = self.egui_ctx {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        self.main_hwnd
+    }
+
     fn perform_shutdown(&mut self) {
         if self.quitting {
             return;
@@ -171,9 +189,27 @@ impl SharedAppState {
         self.engine.shutdown();
         self.hotkeys.take();
         if let Some(ref ctx) = self.egui_ctx {
+            if !self.window_visible {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             ctx.request_repaint();
         }
+        if self.main_hwnd != 0 {
+            unsafe {
+                let hwnd = HWND(self.main_hwnd as *mut _);
+                if IsWindow(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        let _ = thread::Builder::new()
+            .name("QuickClip-ExitWatchdog".into())
+            .spawn(|| {
+                thread::sleep(Duration::from_millis(2500));
+                std::process::exit(0);
+            });
     }
 }
 
@@ -332,6 +368,7 @@ pub fn run_gui(
         quitting: false,
         window_visible: true,
         show_window_requested: false,
+        main_hwnd: 0,
         custom_duration_input,
         egui_ctx: None,
     }));
@@ -391,16 +428,11 @@ pub fn run_gui(
             while !coord_stop_clone.load(Ordering::Relaxed) {
                 // 1. Single-instance restore
                 if act_flag_coord.swap(false, Ordering::SeqCst) {
-                    if let Ok(mut st) = core_coord.lock() {
-                        st.show_window_requested = true;
-                        st.window_visible = true;
-                        if let Some(ref ctx) = st.egui_ctx {
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                            ctx.send_viewport_cmd(ViewportCommand::Focus);
-                            ctx.request_repaint();
-                        }
-                    }
+                    let hwnd = core_coord
+                        .lock()
+                        .map(|mut st| st.show_main_window())
+                        .unwrap_or(0);
+                    win32_restore_and_focus(hwnd);
                 }
 
                 // 2. Engine events
@@ -486,16 +518,11 @@ pub fn run_gui(
                         ..
                     } = ev
                     {
-                        if let Ok(mut st) = core_coord.lock() {
-                            st.show_window_requested = true;
-                            st.window_visible = true;
-                            if let Some(ref ctx) = st.egui_ctx {
-                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                                ctx.request_repaint();
-                            }
-                        }
+                        let hwnd = core_coord
+                            .lock()
+                            .map(|mut st| st.show_main_window())
+                            .unwrap_or(0);
+                        win32_restore_and_focus(hwnd);
                     }
                 }
 
@@ -503,16 +530,11 @@ pub fn run_gui(
                 if let Some(ref ids) = tray_ids {
                     while let Ok(ev) = menu_rx.try_recv() {
                         if ev.id == ids.show {
-                            if let Ok(mut st) = core_coord.lock() {
-                                st.show_window_requested = true;
-                                st.window_visible = true;
-                                if let Some(ref ctx) = st.egui_ctx {
-                                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                                    ctx.request_repaint();
-                                }
-                            }
+                            let hwnd = core_coord
+                                .lock()
+                                .map(|mut st| st.show_main_window())
+                                .unwrap_or(0);
+                            win32_restore_and_focus(hwnd);
                         } else if ev.id == ids.save_replay {
                             if let Ok(mut st) = core_coord.lock() {
                                 st.save_replay_clip();
@@ -566,6 +588,7 @@ pub fn run_gui(
             configure_fonts_and_style(&cc.egui_ctx);
             if let Ok(mut st) = core_ui.lock() {
                 st.egui_ctx = Some(cc.egui_ctx.clone());
+                st.main_hwnd = find_current_thread_main_hwnd();
             }
             Ok(Box::new(QuickClipEguiApp {
                 core: core_ui,
@@ -593,6 +616,12 @@ struct QuickClipEguiApp {
 
 impl eframe::App for QuickClipEguiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(mut st) = self.core.lock() {
+            if st.main_hwnd == 0 {
+                st.main_hwnd = find_current_thread_main_hwnd();
+            }
+        }
+
         // Minimize to System Tray on Close button unless Quitting
         if ctx.input(|i| i.viewport().close_requested()) {
             let quitting = self.core.lock().map(|s| s.quitting).unwrap_or(true);
@@ -1409,6 +1438,48 @@ fn create_tray_icon() -> (Option<TrayIcon>, Option<TrayMenuIds>) {
         .ok();
 
     (tray, Some(ids))
+}
+
+fn win32_restore_and_focus(hwnd_raw: usize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if IsWindow(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn enum_thread_hwnd_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len > 0 {
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title.starts_with("QuickClip") {
+            let out_ptr = lparam.0 as *mut usize;
+            if !out_ptr.is_null() {
+                *out_ptr = hwnd.0 as usize;
+            }
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+fn find_current_thread_main_hwnd() -> usize {
+    let mut found: usize = 0;
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(enum_thread_hwnd_cb),
+            LPARAM(&mut found as *mut usize as isize),
+        );
+    }
+    found
 }
 
 fn open_folder_in_explorer(path: &std::path::Path) {
