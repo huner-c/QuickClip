@@ -10,26 +10,153 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
     ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_MAP_READ, D3D11_MAP_READ_WRITE, D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
+
+#[derive(Debug, Clone, Default)]
+pub struct CursorState {
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    pub shape_type: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub shape_data: Vec<u8>,
+}
+
+impl CursorState {
+    pub fn draw_height(&self) -> u32 {
+        if self.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+            self.height / 2
+        } else {
+            self.height
+        }
+    }
+}
+
+pub(crate) fn blend_cursor_onto_bgra_patch(
+    patch: &mut [u8],
+    patch_row_pitch: usize,
+    patch_w: u32,
+    patch_h: u32,
+    cursor: &CursorState,
+    src_off_x: u32,
+    src_off_y: u32,
+) {
+    let mono_type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+    let color_type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32;
+    let masked_type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32;
+    let shape_pitch = cursor.pitch as usize;
+    let xor_rows_offset = (cursor.height / 2) as usize * shape_pitch;
+
+    for py in 0..patch_h as usize {
+        let sy = src_off_y as usize + py;
+        let row_base = py * patch_row_pitch;
+        if row_base + (patch_w as usize) * 4 > patch.len() {
+            break;
+        }
+        for px in 0..patch_w as usize {
+            let sx = src_off_x as usize + px;
+            let dst_off = row_base + px * 4;
+            if cursor.shape_type == color_type {
+                let src_off = sy * shape_pitch + sx * 4;
+                if src_off + 3 >= cursor.shape_data.len() {
+                    continue;
+                }
+                let sb = cursor.shape_data[src_off];
+                let sg = cursor.shape_data[src_off + 1];
+                let sr = cursor.shape_data[src_off + 2];
+                let sa = cursor.shape_data[src_off + 3];
+                if sa == 255 {
+                    patch[dst_off] = sb;
+                    patch[dst_off + 1] = sg;
+                    patch[dst_off + 2] = sr;
+                    patch[dst_off + 3] = 255;
+                } else if sa > 0 {
+                    let a = sa as u16;
+                    let inv = 255 - a;
+                    patch[dst_off] = ((sb as u16 * a + patch[dst_off] as u16 * inv + 127) / 255) as u8;
+                    patch[dst_off + 1] =
+                        ((sg as u16 * a + patch[dst_off + 1] as u16 * inv + 127) / 255) as u8;
+                    patch[dst_off + 2] =
+                        ((sr as u16 * a + patch[dst_off + 2] as u16 * inv + 127) / 255) as u8;
+                    patch[dst_off + 3] = 255;
+                }
+            } else if cursor.shape_type == mono_type {
+                let byte_x = sx >> 3;
+                let bit_mask = 0x80u8 >> (sx & 7);
+                let and_idx = sy * shape_pitch + byte_x;
+                let xor_idx = xor_rows_offset + sy * shape_pitch + byte_x;
+                if and_idx >= cursor.shape_data.len() || xor_idx >= cursor.shape_data.len() {
+                    continue;
+                }
+                let and_set = (cursor.shape_data[and_idx] & bit_mask) != 0;
+                let xor_set = (cursor.shape_data[xor_idx] & bit_mask) != 0;
+                match (and_set, xor_set) {
+                    (false, false) => {
+                        patch[dst_off] = 0;
+                        patch[dst_off + 1] = 0;
+                        patch[dst_off + 2] = 0;
+                        patch[dst_off + 3] = 255;
+                    }
+                    (false, true) => {
+                        patch[dst_off] = 255;
+                        patch[dst_off + 1] = 255;
+                        patch[dst_off + 2] = 255;
+                        patch[dst_off + 3] = 255;
+                    }
+                    (true, true) => {
+                        patch[dst_off] = 255 - patch[dst_off];
+                        patch[dst_off + 1] = 255 - patch[dst_off + 1];
+                        patch[dst_off + 2] = 255 - patch[dst_off + 2];
+                        patch[dst_off + 3] = 255;
+                    }
+                    (true, false) => {}
+                }
+            } else if cursor.shape_type == masked_type {
+                let src_off = sy * shape_pitch + sx * 4;
+                if src_off + 3 >= cursor.shape_data.len() {
+                    continue;
+                }
+                let sb = cursor.shape_data[src_off];
+                let sg = cursor.shape_data[src_off + 1];
+                let sr = cursor.shape_data[src_off + 2];
+                let sa = cursor.shape_data[src_off + 3];
+                if sa == 0 {
+                    patch[dst_off] = sb;
+                    patch[dst_off + 1] = sg;
+                    patch[dst_off + 2] = sr;
+                } else {
+                    patch[dst_off] ^= sb;
+                    patch[dst_off + 1] ^= sg;
+                    patch[dst_off + 2] ^= sr;
+                }
+                patch[dst_off + 3] = 255;
+            }
+        }
+    }
+}
 
 pub struct GpuPipeline {
     pub device: ID3D11Device,
@@ -41,6 +168,9 @@ pub struct GpuPipeline {
     vp: ID3D11VideoProcessor,
     pub bgra_tex: ID3D11Texture2D,
     bgra_in_view: ID3D11VideoProcessorInputView,
+    composited_bgra_tex: ID3D11Texture2D,
+    composited_bgra_in_view: ID3D11VideoProcessorInputView,
+    cursor_patch_staging: Option<(u32, u32, ID3D11Texture2D)>,
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     pool_cursor: usize,
     staging_nv12: Option<ID3D11Texture2D>,
@@ -189,6 +319,23 @@ impl GpuPipeline {
                 .map_err(|e| format!("VideoProcessorInputView oluşturulamadı: {e}"))?;
             let bgra_in_view = bgra_in_opt.unwrap();
 
+            let mut comp_tex_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&bgra_desc, None, Some(&mut comp_tex_opt))
+                .map_err(|e| format!("Kompozit BGRA doku oluşturulamadı: {e}"))?;
+            let composited_bgra_tex = comp_tex_opt.unwrap();
+
+            let mut comp_in_opt: Option<ID3D11VideoProcessorInputView> = None;
+            video_device
+                .CreateVideoProcessorInputView(
+                    &composited_bgra_tex,
+                    &vp_enum,
+                    &in_view_desc,
+                    Some(&mut comp_in_opt),
+                )
+                .map_err(|e| format!("Kompozit InputView oluşturulamadı: {e}"))?;
+            let composited_bgra_in_view = comp_in_opt.unwrap();
+
             // Allocate a small ring of 4 NV12 textures so Async Hardware MFTs never race on an in-flight surface
             let mut nv12_pool = Vec::with_capacity(4);
             let nv12_desc = D3D11_TEXTURE2D_DESC {
@@ -241,6 +388,9 @@ impl GpuPipeline {
                 vp,
                 bgra_tex,
                 bgra_in_view,
+                composited_bgra_tex,
+                composited_bgra_in_view,
+                cursor_patch_staging: None,
                 nv12_pool,
                 pool_cursor: 0,
                 staging_nv12: None,
@@ -252,11 +402,137 @@ impl GpuPipeline {
         }
     }
 
-    pub fn convert_bgra_to_nv12(&mut self, frame_index: u32) -> Result<ID3D11Texture2D, String> {
+    pub fn convert_bgra_to_nv12(
+        &mut self,
+        frame_index: u32,
+        cursor: Option<&CursorState>,
+    ) -> Result<ID3D11Texture2D, String> {
         unsafe {
+            let mut use_composited = false;
+            if let Some(cur) = cursor {
+                let dh = cur.draw_height();
+                if cur.visible && cur.width > 0 && dh > 0 && !cur.shape_data.is_empty() {
+                    let left = cur.x.max(0);
+                    let top = cur.y.max(0);
+                    let right = (cur.x + cur.width as i32).min(self.src_width as i32);
+                    let bottom = (cur.y + dh as i32).min(self.src_height as i32);
+                    if right > left && bottom > top {
+                        let dst_x = left as u32;
+                        let dst_y = top as u32;
+                        let rw = (right - left) as u32;
+                        let rh = (bottom - top) as u32;
+                        let src_off_x = (left - cur.x) as u32;
+                        let src_off_y = (top - cur.y) as u32;
+
+                        let need_new_staging = match self.cursor_patch_staging {
+                            Some((sw, sh, _)) => sw < rw || sh < rh,
+                            None => true,
+                        };
+                        if need_new_staging {
+                            let alloc_w = rw.max(64);
+                            let alloc_h = rh.max(64);
+                            let stg_desc = D3D11_TEXTURE2D_DESC {
+                                Width: alloc_w,
+                                Height: alloc_h,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                CPUAccessFlags: (D3D11_CPU_ACCESS_READ.0 | D3D11_CPU_ACCESS_WRITE.0)
+                                    as u32,
+                                MiscFlags: 0,
+                            };
+                            let mut stg_opt: Option<ID3D11Texture2D> = None;
+                            if self
+                                .device
+                                .CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
+                                .is_ok()
+                            {
+                                if let Some(tex) = stg_opt {
+                                    self.cursor_patch_staging = Some((alloc_w, alloc_h, tex));
+                                }
+                            }
+                        }
+
+                        if let Some((_, _, ref staging)) = self.cursor_patch_staging {
+                            self.context
+                                .CopyResource(&self.composited_bgra_tex, &self.bgra_tex);
+                            let src_box = D3D11_BOX {
+                                left: dst_x,
+                                top: dst_y,
+                                front: 0,
+                                right: dst_x + rw,
+                                bottom: dst_y + rh,
+                                back: 1,
+                            };
+                            self.context.CopySubresourceRegion(
+                                staging,
+                                0,
+                                0,
+                                0,
+                                0,
+                                &self.bgra_tex,
+                                0,
+                                Some(&src_box),
+                            );
+
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if self
+                                .context
+                                .Map(staging, 0, D3D11_MAP_READ_WRITE, 0, Some(&mut mapped))
+                                .is_ok()
+                            {
+                                let pitch = mapped.RowPitch as usize;
+                                let total_bytes = pitch * rh as usize;
+                                if !mapped.pData.is_null() && total_bytes > 0 {
+                                    let slice = std::slice::from_raw_parts_mut(
+                                        mapped.pData as *mut u8,
+                                        total_bytes,
+                                    );
+                                    blend_cursor_onto_bgra_patch(
+                                        slice, pitch, rw, rh, cur, src_off_x, src_off_y,
+                                    );
+                                }
+                                self.context.Unmap(staging, 0);
+
+                                let back_box = D3D11_BOX {
+                                    left: 0,
+                                    top: 0,
+                                    front: 0,
+                                    right: rw,
+                                    bottom: rh,
+                                    back: 1,
+                                };
+                                self.context.CopySubresourceRegion(
+                                    &self.composited_bgra_tex,
+                                    0,
+                                    dst_x,
+                                    dst_y,
+                                    0,
+                                    staging,
+                                    0,
+                                    Some(&back_box),
+                                );
+                                use_composited = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let idx = self.pool_cursor % self.nv12_pool.len();
             self.pool_cursor = self.pool_cursor.wrapping_add(1);
             let (ref nv12_tex, ref out_view) = self.nv12_pool[idx];
+            let active_in_view = if use_composited {
+                self.composited_bgra_in_view.clone()
+            } else {
+                self.bgra_in_view.clone()
+            };
 
             let stream = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -265,7 +541,7 @@ impl GpuPipeline {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_in_view.clone())),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(active_in_view)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
@@ -340,6 +616,7 @@ pub struct DesktopDuplicator {
     dupl: Option<IDXGIOutputDuplication>,
     has_frame: bool,
     access_denied: bool,
+    cursor: CursorState,
 }
 
 impl DesktopDuplicator {
@@ -360,6 +637,7 @@ impl DesktopDuplicator {
                 dupl: None,
                 has_frame: false,
                 access_denied: false,
+                cursor: CursorState::default(),
             };
             let _ = inst.recreate();
             Ok(inst)
@@ -370,8 +648,13 @@ impl DesktopDuplicator {
         self.access_denied
     }
 
+    pub fn cursor_state(&self) -> &CursorState {
+        &self.cursor
+    }
+
     fn recreate(&mut self) -> Result<(), String> {
         self.dupl = None;
+        self.cursor.visible = false;
         unsafe {
             match self.output1.DuplicateOutput(&self.device) {
                 Ok(d) => {
@@ -410,10 +693,38 @@ impl DesktopDuplicator {
             let mut resource_opt = None;
             match dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt) {
                 Ok(()) => {
-                    if let Some(res) = resource_opt {
-                        if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
-                            context.CopyResource(dest_bgra, &tex);
-                            self.has_frame = true;
+                    if !self.has_frame || frame_info.LastPresentTime != 0 {
+                        if let Some(res) = resource_opt {
+                            if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
+                                context.CopyResource(dest_bgra, &tex);
+                                self.has_frame = true;
+                            }
+                        }
+                    }
+                    if frame_info.LastMouseUpdateTime != 0 {
+                        self.cursor.visible = frame_info.PointerPosition.Visible.as_bool();
+                        self.cursor.x = frame_info.PointerPosition.Position.x;
+                        self.cursor.y = frame_info.PointerPosition.Position.y;
+                    }
+                    if frame_info.PointerShapeBufferSize > 0 {
+                        let req_buf = frame_info.PointerShapeBufferSize as usize;
+                        self.cursor.shape_data.resize(req_buf, 0);
+                        let mut actual_size: u32 = 0;
+                        let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                        if dupl
+                            .GetFramePointerShape(
+                                frame_info.PointerShapeBufferSize,
+                                self.cursor.shape_data.as_mut_ptr() as *mut _,
+                                &mut actual_size,
+                                &mut shape_info,
+                            )
+                            .is_ok()
+                        {
+                            self.cursor.shape_data.truncate(actual_size as usize);
+                            self.cursor.shape_type = shape_info.Type;
+                            self.cursor.width = shape_info.Width;
+                            self.cursor.height = shape_info.Height;
+                            self.cursor.pitch = shape_info.Pitch;
                         }
                     }
                     let _ = dupl.ReleaseFrame();
@@ -739,5 +1050,124 @@ fn capture_bgra_gdi(left: i32, top: i32, width: u32, height: u32) -> Result<Vec<
         } else {
             Err("GDI BitBlt başarısız.".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_blend_supports_color_monochrome_and_masked_color() {
+        // 1. Color straight-alpha blend + clipped offset
+        let mut patch = vec![100u8; 4 * 4 * 4]; // 4x4 patch, BGRA=100
+        let color_cursor = CursorState {
+            visible: true,
+            x: -1,
+            y: 0,
+            shape_type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+            width: 3,
+            height: 2,
+            pitch: 12,
+            // Pixel (1,0) opaque red, Pixel (2,0) ~50% green, Pixel (1,1) transparent
+            shape_data: vec![
+                0, 0, 0, 0, 0, 0, 250, 255, 0, 200, 0, 128,
+                0, 0, 0, 0, 50, 50, 50, 0, 10, 20, 30, 255,
+            ],
+        };
+        blend_cursor_onto_bgra_patch(&mut patch, 16, 2, 2, &color_cursor, 1, 0);
+        // (0,0) in patch <- src (1,0) opaque red
+        assert_eq!(&patch[0..4], &[0, 0, 250, 255]);
+        // (1,0) in patch <- src (2,0) 50% green over 100
+        assert!((patch[5] as i32 - 150).abs() <= 2);
+        // (0,1) in patch <- src (1,1) transparent -> stays 100
+        assert_eq!(&patch[16..20], &[100, 100, 100, 100]);
+        // (1,1) in patch <- src (2,1) opaque (10,20,30)
+        assert_eq!(&patch[20..24], &[10, 20, 30, 255]);
+
+        // 2. Monochrome 4x2 AND/XOR (top 2 rows AND, bottom 2 rows XOR)
+        // Row 0 bits: px0=(0,0 black), px1=(0,1 white), px2=(1,0 keep), px3=(1,1 invert)
+        // AND row 0 = 0b0011_0000 = 0x30, XOR row 0 = 0b0101_0000 = 0x50
+        let mut mono_patch = vec![40u8; 4 * 4];
+        let mono_cursor = CursorState {
+            visible: true,
+            x: 0,
+            y: 0,
+            shape_type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            width: 4,
+            height: 4,
+            pitch: 1,
+            shape_data: vec![0x30, 0x00, 0x50, 0x00],
+        };
+        blend_cursor_onto_bgra_patch(&mut mono_patch, 16, 4, 1, &mono_cursor, 0, 0);
+        assert_eq!(&mono_patch[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&mono_patch[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&mono_patch[8..12], &[40, 40, 40, 40]);
+        assert_eq!(&mono_patch[12..16], &[215, 215, 215, 255]);
+
+        // 3. Masked color (alpha=0 => opaque, alpha!=0 => XOR)
+        let mut masked_patch = vec![0x0Fu8; 2 * 4];
+        let masked_cursor = CursorState {
+            visible: true,
+            x: 0,
+            y: 0,
+            shape_type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32,
+            width: 2,
+            height: 1,
+            pitch: 8,
+            shape_data: vec![12, 34, 56, 0, 0xFF, 0x00, 0xF0, 1],
+        };
+        blend_cursor_onto_bgra_patch(&mut masked_patch, 8, 2, 1, &masked_cursor, 0, 0);
+        assert_eq!(&masked_patch[0..4], &[12, 34, 56, 255]);
+        assert_eq!(&masked_patch[4..8], &[0xF0, 0x0F, 0xFF, 255]);
+    }
+
+    #[test]
+    fn gpu_pipeline_composites_cursor_without_mutating_clean_bgra() {
+        let mon = crate::system::monitors::enumerate_monitors()
+            .into_iter()
+            .next()
+            .expect("En az bir monitör bulunmalı");
+        let mut pipeline = GpuPipeline::new(&mon, None, 60).expect("GpuPipeline");
+        let mut pat = SyntheticGpuPattern::new(&pipeline.device, pipeline.src_width, pipeline.src_height)
+            .expect("SyntheticGpuPattern");
+        pat.draw_into(&pipeline.context, &pipeline.bgra_tex, 0).unwrap();
+
+        let w = pipeline.out_width as usize;
+        let cx = (w / 2).min(216);
+        let cy = (pipeline.out_height as usize / 2).min(216);
+        let white_cursor = CursorState {
+            visible: true,
+            x: cx as i32 - 16,
+            y: cy as i32 - 16,
+            shape_type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+            width: 32,
+            height: 32,
+            pitch: 128,
+            shape_data: vec![255u8; 128 * 32],
+        };
+
+        let nv12_base = pipeline.convert_bgra_to_nv12(0, None).unwrap();
+        let y_base = pipeline.read_nv12_cpu_bytes(&nv12_base).unwrap();
+
+        let nv12_with = pipeline.convert_bgra_to_nv12(1, Some(&white_cursor)).unwrap();
+        let y_with = pipeline.read_nv12_cpu_bytes(&nv12_with).unwrap();
+
+        let nv12_after = pipeline.convert_bgra_to_nv12(2, None).unwrap();
+        let y_after = pipeline.read_nv12_cpu_bytes(&nv12_after).unwrap();
+
+        let idx = cy * w + cx;
+        assert!(
+            y_with[idx] as i32 > y_base[idx] as i32 + 120,
+            "White cursor should sharply increase NV12 Y luma (base={}, with={})",
+            y_base[idx],
+            y_with[idx]
+        );
+        assert!(
+            (y_after[idx] as i32 - y_base[idx] as i32).abs() <= 2,
+            "Subsequent None frame must have zero cursor trail (base={}, after={})",
+            y_base[idx],
+            y_after[idx]
+        );
     }
 }

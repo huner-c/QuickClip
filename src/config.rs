@@ -298,6 +298,7 @@ pub struct UserSettings {
     pub monitor_index: usize,
     pub region_mode: bool,
     pub capture_audio: bool,
+    pub capture_cursor: bool,
     pub replay_enabled: bool,
     pub replay_duration_sec: u32,
     pub fps: u32,
@@ -314,6 +315,7 @@ impl Default for UserSettings {
             monitor_index: 1,
             region_mode: false,
             capture_audio: true,
+            capture_cursor: true,
             replay_enabled: false,
             replay_duration_sec: 60,
             fps: 60,
@@ -432,6 +434,7 @@ mod tests {
         let loaded = load_settings(&file);
         assert_eq!(loaded.record_hotkey, "F7");
         assert_eq!(loaded.capture_audio, false);
+        assert_eq!(loaded.capture_cursor, true);
         assert_eq!(loaded.region_mode, true);
         assert_eq!(loaded.replay_enabled, false);
         assert_eq!(loaded.replay_duration_sec, 60);
@@ -440,6 +443,7 @@ mod tests {
         custom.replay_enabled = true;
         custom.replay_duration_sec = 180;
         custom.replay_hotkey = "Ctrl+Shift+M".into();
+        custom.capture_cursor = false;
         save_settings(&custom, &file).unwrap();
 
         let reloaded = load_settings(&file);

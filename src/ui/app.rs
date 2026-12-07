@@ -566,8 +566,8 @@ pub fn run_gui(
     let viewport_icon = load_eframe_icon();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("QuickClip — Zero-Copy Ekran Kayıt & Anlık Tekrar")
-        .with_inner_size([475.0, 585.0])
-        .with_min_inner_size([450.0, 540.0])
+        .with_inner_size([475.0, 612.0])
+        .with_min_inner_size([450.0, 565.0])
         .with_resizable(true);
     if let Some(ic) = viewport_icon {
         viewport = viewport.with_icon(Arc::new(ic));
@@ -1042,7 +1042,7 @@ impl eframe::App for QuickClipEguiApp {
                         });
                     });
 
-                    // Audio & Startup checkboxes
+                    // Audio & Cursor checkboxes
                     ui.horizontal(|ui| {
                         let mut aud = settings.capture_audio;
                         ui.add_enabled_ui(can_edit_pipeline, |ui| {
@@ -1063,6 +1063,23 @@ impl eframe::App for QuickClipEguiApp {
                             }
                         });
 
+                        let mut cur = settings.capture_cursor;
+                        if ui.checkbox(&mut cur, "İmleci Kaydet").changed() {
+                            if let Ok(mut st) = self.core.lock() {
+                                st.settings.capture_cursor = cur;
+                                st.engine.set_capture_cursor(cur);
+                                st.persist();
+                                st.set_status(if cur {
+                                    "Fare imleci kaydı açıldı."
+                                } else {
+                                    "Fare imleci kaydı kapatıldı."
+                                });
+                            }
+                        }
+                    });
+
+                    // Windows startup checkbox
+                    ui.horizontal(|ui| {
                         let mut start_win = startup_enabled;
                         if ui.checkbox(&mut start_win, "Windows ile Başlat").changed() {
                             if let Ok(mut st) = self.core.lock() {

@@ -53,6 +53,7 @@ pub struct CaptureEngine {
     resume_replay_after_rec: bool,
     event_tx: mpsc::Sender<EngineEvent>,
     use_synthetic: bool,
+    capture_cursor: Arc<AtomicBool>,
 }
 
 struct SharedState {
@@ -92,6 +93,7 @@ impl CaptureEngine {
             resume_replay_after_rec: false,
             event_tx,
             use_synthetic,
+            capture_cursor: Arc::new(AtomicBool::new(settings.capture_cursor)),
         }
     }
 
@@ -117,6 +119,10 @@ impl CaptureEngine {
         }
     }
 
+    pub fn set_capture_cursor(&self, enabled: bool) {
+        self.capture_cursor.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn start_replay(&mut self, settings: &UserSettings, monitor: MonitorInfo) {
         self.stop_active_worker();
 
@@ -133,6 +139,7 @@ impl CaptureEngine {
         let ev_tx = self.event_tx.clone();
         let cfg = settings.clone();
         let synthetic = self.use_synthetic;
+        let capture_cursor = Arc::clone(&self.capture_cursor);
 
         match thread::Builder::new()
             .name("QuickClip-ReplayLoop".into())
@@ -145,6 +152,7 @@ impl CaptureEngine {
                     synthetic,
                     shared,
                     stop_clone,
+                    capture_cursor,
                     ev_tx,
                 );
             }) {
@@ -243,6 +251,7 @@ impl CaptureEngine {
         let ev_tx = self.event_tx.clone();
         let cfg = settings.clone();
         let synthetic = self.use_synthetic;
+        let capture_cursor = Arc::clone(&self.capture_cursor);
 
         match thread::Builder::new()
             .name("QuickClip-DirectRecord".into())
@@ -255,6 +264,7 @@ impl CaptureEngine {
                     synthetic,
                     shared,
                     stop_clone,
+                    capture_cursor,
                     ev_tx,
                 );
             }) {
@@ -391,6 +401,7 @@ fn run_capture_worker(
     force_synthetic: bool,
     shared: Arc<Mutex<SharedState>>,
     stop_flag: Arc<AtomicBool>,
+    capture_cursor: Arc<AtomicBool>,
     ev_tx: mpsc::Sender<EngineEvent>,
 ) {
     let _guard = match ComMfGuard::enter() {
@@ -548,7 +559,12 @@ fn run_capture_worker(
             }
         }
 
-        let nv12_tex = match pipeline.convert_bgra_to_nv12(frame_index) {
+        let cursor_opt = if capture_cursor.load(Ordering::Relaxed) {
+            duplicator.as_ref().map(|d| d.cursor_state())
+        } else {
+            None
+        };
+        let nv12_tex = match pipeline.convert_bgra_to_nv12(frame_index, cursor_opt) {
             Ok(t) => t,
             Err(e) => {
                 let _ = ev_tx.send(EngineEvent::Error(e));
@@ -1093,7 +1109,7 @@ mod tests {
         let mut raw_video: Vec<EncodedVideoPacket> = Vec::new();
         for idx in 0..130u32 {
             pat.draw_into(&pipeline.context, &pipeline.bgra_tex, idx).unwrap();
-            let nv12 = pipeline.convert_bgra_to_nv12(idx).unwrap();
+            let nv12 = pipeline.convert_bgra_to_nv12(idx, None).unwrap();
             let pts = (idx as i64) * frame_dur_100ns;
             let pkts = video_enc
                 .encode_nv12_texture(&mut pipeline, &nv12, pts, frame_dur_100ns)
