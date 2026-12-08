@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -392,6 +393,25 @@ impl Drop for ComMfGuard {
     }
 }
 
+struct HighResTimerGuard(bool);
+
+impl HighResTimerGuard {
+    fn enter() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self(ok)
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_worker(
     target: WorkerTarget,
@@ -414,6 +434,7 @@ fn run_capture_worker(
             return;
         }
     };
+    let _timer_guard = HighResTimerGuard::enter();
 
     let fps = settings.fps.max(15);
     let bitrate_bps = settings.bitrate_mbps * 1_000_000;
@@ -510,15 +531,17 @@ fn run_capture_worker(
     let mut direct_start_pts: Option<i64> = None;
     let mut pending_direct_audio: Vec<EncodedAudioPacket> = Vec::new();
 
-    let frame_dur = Duration::from_secs_f64(1.0 / fps as f64);
     let frame_dur_100ns = 10_000_000i64 / fps as i64;
-    let mut frame_index: u32 = 0;
+    let mut slot_index: u64 = 0;
+    let mut vp_frame_index: u32 = 0;
+    let mut synth_bgra_gen: u64 = 0;
+    let mut prev_pts_100ns: Option<i64> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let slot_target = anchor + frame_dur * frame_index;
+        let slot_target = anchor + Duration::from_secs_f64((slot_index as f64) / (fps as f64));
         let now = Instant::now();
         if now < slot_target {
-            let wait = (slot_target - now).min(Duration::from_millis(8));
+            let wait = (slot_target - now).min(Duration::from_millis(4));
             thread::sleep(wait);
             // Process ready audio chunks while pacing video
             drain_audio_chunks(
@@ -532,6 +555,18 @@ fn run_capture_worker(
             );
             continue;
         }
+
+        let elapsed_slots = ((now - anchor).as_secs_f64() * (fps as f64)).floor() as u64;
+        if elapsed_slots > slot_index {
+            slot_index = elapsed_slots;
+        }
+        let mut pts_100ns = ((slot_index as i128 * 10_000_000i128) / (fps as i128)) as i64;
+        if let Some(prev) = prev_pts_100ns {
+            if pts_100ns <= prev {
+                pts_100ns = prev + frame_dur_100ns;
+            }
+        }
+        prev_pts_100ns = Some(pts_100ns);
 
         // Acquire latest frame into VRAM BGRA texture
         let mut frame_ok = false;
@@ -555,7 +590,8 @@ fn run_capture_worker(
         }
         if !frame_ok {
             if let Some(ref mut pat) = synthetic_pat {
-                let _ = pat.draw_into(&pipeline.context, &pipeline.bgra_tex, frame_index);
+                let _ = pat.draw_into(&pipeline.context, &pipeline.bgra_tex, vp_frame_index);
+                synth_bgra_gen = synth_bgra_gen.wrapping_add(1);
             }
         }
 
@@ -564,7 +600,15 @@ fn run_capture_worker(
         } else {
             None
         };
-        let nv12_tex = match pipeline.convert_bgra_to_nv12(frame_index, cursor_opt) {
+        let bgra_gen = if frame_ok {
+            duplicator
+                .as_ref()
+                .map(|d| d.present_gen())
+                .unwrap_or(synth_bgra_gen)
+        } else {
+            synth_bgra_gen
+        };
+        let nv12_tex = match pipeline.convert_bgra_to_nv12(vp_frame_index, bgra_gen, cursor_opt) {
             Ok(t) => t,
             Err(e) => {
                 let _ = ev_tx.send(EngineEvent::Error(e));
@@ -572,7 +616,6 @@ fn run_capture_worker(
             }
         };
 
-        let pts_100ns = (frame_index as i64) * frame_dur_100ns;
         match video_enc.encode_nv12_texture(&mut pipeline, &nv12_tex, pts_100ns, frame_dur_100ns) {
             Ok(pkts) => {
                 for pkt in pkts {
@@ -609,7 +652,8 @@ fn run_capture_worker(
             &mut pending_direct_audio,
         );
 
-        frame_index = frame_index.wrapping_add(1);
+        slot_index = slot_index.saturating_add(1);
+        vp_frame_index = vp_frame_index.wrapping_add(1);
     }
 
     // Clean shutdown of audio first
@@ -658,7 +702,7 @@ fn run_capture_worker(
     }
 
     if let (Some(writer), Some(path)) = (mp4_writer.take(), direct_path.take()) {
-        let total_dur = ((frame_index as f64) / fps as f64).max(0.0);
+        let total_dur = anchor.elapsed().as_secs_f64().max(0.0);
         match writer.finalize() {
             Ok(()) => {
                 let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1109,7 +1153,7 @@ mod tests {
         let mut raw_video: Vec<EncodedVideoPacket> = Vec::new();
         for idx in 0..130u32 {
             pat.draw_into(&pipeline.context, &pipeline.bgra_tex, idx).unwrap();
-            let nv12 = pipeline.convert_bgra_to_nv12(idx, None).unwrap();
+            let nv12 = pipeline.convert_bgra_to_nv12(idx, idx as u64, None).unwrap();
             let pts = (idx as i64) * frame_dur_100ns;
             let pkts = video_enc
                 .encode_nv12_texture(&mut pipeline, &nv12, pts, frame_dur_100ns)
@@ -1257,6 +1301,95 @@ mod tests {
             let err = String::from_utf8_lossy(&dec.stderr);
             assert!(dec.status.success(), "ffmpeg video-only decode başarısız: {err}");
             assert!(err.trim().is_empty(), "ffmpeg video-only decode hatası: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_capture_on_60fps_encoder_preserves_realtime_1x_duration() {
+        let dir = std::env::temp_dir().join(format!("qc_1x_pts_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _guard = ComMfGuard::enter().expect("COM/MF init");
+        let mon = crate::system::monitors::enumerate_monitors()
+            .into_iter()
+            .next()
+            .expect("En az bir monitör bulunmalı");
+
+        let fps = 60u32;
+        let bitrate_bps = 20_000_000u32;
+        let frame_dur_100ns = 10_000_000i64 / fps as i64;
+
+        let mut pipeline = GpuPipeline::new(&mon, None, fps).expect("GpuPipeline");
+        let mut video_enc = MfH264Encoder::new(&pipeline, fps, bitrate_bps).expect("MfH264Encoder");
+        let mut pat =
+            SyntheticGpuPattern::new(&pipeline.device, pipeline.src_width, pipeline.src_height)
+                .expect("SyntheticGpuPattern");
+
+        let mut pkts: Vec<EncodedVideoPacket> = Vec::new();
+        for i in 0..30u64 {
+            let slot = i * 2; // 30 real FPS simulated over 1.0s on 60 FPS encoder
+            let pts_100ns = ((slot as i128 * 10_000_000i128) / (fps as i128)) as i64;
+            pat.draw_into(&pipeline.context, &pipeline.bgra_tex, i as u32)
+                .unwrap();
+            let nv12 = pipeline
+                .convert_bgra_to_nv12(i as u32, i + 1, None)
+                .unwrap();
+            let produced = video_enc
+                .encode_nv12_texture(&mut pipeline, &nv12, pts_100ns, frame_dur_100ns)
+                .unwrap();
+            pkts.extend(produced);
+        }
+        pkts.extend(video_enc.drain());
+        assert!(!pkts.is_empty(), "Kodlayıcı paket üretmedi");
+
+        let mp4_path = dir.join("realtime_1x.mp4");
+        let writer = NativeMp4Writer::create(
+            &mp4_path,
+            pipeline.out_width,
+            pipeline.out_height,
+            fps,
+            bitrate_bps,
+            &video_enc.sps_pps,
+            None,
+        )
+        .expect("NativeMp4Writer");
+        for p in &pkts {
+            writer.write_video_packet(p).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        if let Ok(out) = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                &mp4_path.to_string_lossy(),
+            ])
+            .output()
+        {
+            assert!(out.status.success(), "ffprobe failed");
+            let s = String::from_utf8_lossy(&out.stdout);
+            let dur: f64 = s.trim().parse().expect("duration float");
+            println!("Slow-capture 60fps MP4 duration={dur:.4}s (expected ~1.0s, NOT 0.5s)");
+            assert!(
+                (0.90..=1.20).contains(&dur),
+                "Beklenen gerçek zamanlı ~1.0s süre yerine {dur:.4}s yazıldı (hızlanma hatası!)"
+            );
+        }
+
+        if let Ok(dec) = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i", &mp4_path.to_string_lossy(), "-f", "null", "-"])
+            .output()
+        {
+            let err = String::from_utf8_lossy(&dec.stderr);
+            assert!(dec.status.success(), "ffmpeg decode başarısız: {err}");
+            assert!(err.trim().is_empty(), "ffmpeg decode hatası: {err}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
