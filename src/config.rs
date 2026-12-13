@@ -77,7 +77,7 @@ pub struct MonitorInfo {
 
 impl MonitorInfo {
     pub fn label(&self) -> String {
-        let primary_tag = if self.is_primary { " • Birincil" } else { "" };
+        let primary_tag = if self.is_primary { " • Primary" } else { "" };
         let hz_tag = if self.refresh_hz > 0 {
             format!(" • {}Hz", self.refresh_hz)
         } else {
@@ -85,12 +85,12 @@ impl MonitorInfo {
         };
         if self.name.is_empty() {
             format!(
-                "Ekran {} ({}x{}{}{})",
+                "Display {} ({}x{}{}{})",
                 self.index, self.width, self.height, hz_tag, primary_tag
             )
         } else {
             format!(
-                "Ekran {} • {} ({}x{}{}{})",
+                "Display {} • {} ({}x{}{}{})",
                 self.index, self.name, self.width, self.height, hz_tag, primary_tag
             )
         }
@@ -112,12 +112,12 @@ impl HotkeySpec {
 pub fn parse_hotkey(spec: &str) -> Result<HotkeySpec, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err("Kısayol boş olamaz.".into());
+        return Err("Hotkey cannot be empty.".into());
     }
 
     let parts: Vec<&str> = trimmed.split('+').map(|s| s.trim()).collect();
     if parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("Geçersiz kısayol sözdizimi: {spec}"));
+        return Err(format!("Invalid hotkey syntax: {spec}"));
     }
 
     let mut mods: u32 = 0;
@@ -129,38 +129,38 @@ pub fn parse_hotkey(spec: &str) -> Result<HotkeySpec, String> {
         match lower.as_str() {
             "ctrl" | "control" => {
                 if is_last {
-                    return Err("Sadece Ctrl kısayol olamaz.".into());
+                    return Err("Ctrl alone cannot be used as a hotkey.".into());
                 }
                 mods |= MOD_CONTROL.0;
             }
             "alt" => {
                 if is_last {
-                    return Err("Sadece Alt kısayol olamaz.".into());
+                    return Err("Alt alone cannot be used as a hotkey.".into());
                 }
                 mods |= MOD_ALT.0;
             }
             "shift" => {
                 if is_last {
-                    return Err("Sadece Shift kısayol olamaz.".into());
+                    return Err("Shift alone cannot be used as a hotkey.".into());
                 }
                 mods |= MOD_SHIFT.0;
             }
             "win" | "super" | "meta" => {
                 if is_last {
-                    return Err("Sadece Win kısayol olamaz.".into());
+                    return Err("Win alone cannot be used as a hotkey.".into());
                 }
                 mods |= MOD_WIN.0;
             }
             _ => {
                 if !is_last {
-                    return Err(format!("Kısayolda birden fazla ana tuş olamaz: {spec}"));
+                    return Err(format!("Hotkey cannot contain multiple main keys: {spec}"));
                 }
                 main_key = Some(part);
             }
         }
     }
 
-    let key_str = main_key.ok_or_else(|| format!("Kısayolda ana tuş eksik: {spec}"))?;
+    let key_str = main_key.ok_or_else(|| format!("Missing main key in hotkey: {spec}"))?;
     let key_lower = key_str.to_ascii_lowercase();
 
     let (vk, bare_allowed) = if key_lower.starts_with('f') && key_lower.len() <= 3 {
@@ -168,17 +168,17 @@ pub fn parse_hotkey(spec: &str) -> Result<HotkeySpec, String> {
             if (1..=24).contains(&n) {
                 (VK_F1.0 as u32 + (n - 1), true)
             } else {
-                return Err(format!("Desteklenmeyen fonksiyon tuşu: {key_str}"));
+                return Err(format!("Unsupported function key: {key_str}"));
             }
         } else {
-            return Err(format!("Desteklenmeyen tuş: {key_str}"));
+            return Err(format!("Unsupported key: {key_str}"));
         }
     } else if key_str.len() == 1 {
         let ch = key_str.chars().next().unwrap().to_ascii_uppercase();
         if ch.is_ascii_alphanumeric() {
             (ch as u32, false)
         } else {
-            return Err(format!("Desteklenmeyen tuş: {key_str}"));
+            return Err(format!("Unsupported key: {key_str}"));
         }
     } else {
         match key_lower.as_str() {
@@ -198,13 +198,13 @@ pub fn parse_hotkey(spec: &str) -> Result<HotkeySpec, String> {
             "tab" => (VK_TAB.0 as u32, false),
             "backspace" => (VK_BACK.0 as u32, false),
             "enter" | "return" => (VK_RETURN.0 as u32, false),
-            _ => return Err(format!("Desteklenmeyen tuş: {key_str}")),
+            _ => return Err(format!("Unsupported key: {key_str}")),
         }
     };
 
     if mods == 0 && !bare_allowed {
         return Err(format!(
-            "'{key_str}' tek başına atanamaz; Ctrl, Alt veya Shift ile birleştirin."
+            "'{key_str}' cannot be assigned alone; combine it with Ctrl, Alt, or Shift."
         ));
     }
 

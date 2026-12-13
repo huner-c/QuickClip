@@ -13,7 +13,7 @@ pub fn is_run_at_startup_enabled() -> bool {
 
 pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
-        .map_err(|e| format!("Uygulama yolu çözülemedi: {e}"))?;
+        .map_err(|e| format!("Could not resolve executable path: {e}"))?;
     let cmd = format!("\"{}\"", exe.display());
     set_run_at_startup_at(RUN_SUBKEY, APP_VALUE_NAME, enabled, &cmd)
 }
@@ -67,14 +67,14 @@ pub fn set_run_at_startup_at(
                 None,
             )
             .ok()
-            .map_err(|e| format!("Başlangıç kayıt defteri açılamadı: {e}"))?;
+            .map_err(|e| format!("Could not open startup registry key: {e}"))?;
 
             let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_slice =
                 std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let res = RegSetValueExW(hkey, &val, 0, REG_SZ, Some(byte_slice))
                 .ok()
-                .map_err(|e| format!("Başlangıç anahtarı yazılamadı: {e}"));
+                .map_err(|e| format!("Could not write startup registry value: {e}"));
             let _ = RegCloseKey(hkey);
             res
         } else {

@@ -167,7 +167,7 @@ impl CaptureEngine {
                 }
                 let _ = self
                     .event_tx
-                    .send(EngineEvent::Error(format!("Anlık Tekrar başlatılamadı: {e}")));
+                    .send(EngineEvent::Error(format!("Failed to start Instant Replay: {e}")));
             }
         }
     }
@@ -193,7 +193,7 @@ impl CaptureEngine {
 
         let Some(snap) = snap_opt else {
             let _ = self.event_tx.send(EngineEvent::Status(
-                "Anlık Tekrar arabelleğinde henüz kaydedilecek görüntü yok.".into(),
+                "No frames buffered in Instant Replay yet.".into(),
             ));
             return;
         };
@@ -217,7 +217,7 @@ impl CaptureEngine {
                     }
                     Err(e) => {
                         let _ = ev_tx.send(EngineEvent::Error(format!(
-                            "Anlık tekrar MP4 kaydedilemedi: {e}"
+                            "Failed to save Instant Replay MP4: {e}"
                         )));
                     }
                 }
@@ -280,7 +280,7 @@ impl CaptureEngine {
                 }
                 let _ = self
                     .event_tx
-                    .send(EngineEvent::Error(format!("Kayıt başlatılamadı: {e}")));
+                    .send(EngineEvent::Error(format!("Failed to start recording: {e}")));
             }
         }
     }

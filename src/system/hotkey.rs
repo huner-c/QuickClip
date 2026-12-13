@@ -113,7 +113,7 @@ fn try_register_one(id: i32, raw_spec: &str, active: &mut Vec<i32>) -> Result<St
     let spec = parse_hotkey(&canon)?;
     unsafe {
         RegisterHotKey(None, id, spec.win32_modifiers(), spec.vk)
-            .map_err(|e| format!("{canon} kaydedilemedi (başka program kullanıyor olabilir): {e}"))?;
+            .map_err(|e| format!("Could not register {canon} (may be in use by another app): {e}"))?;
     }
     active.push(id);
     Ok(canon)
@@ -128,7 +128,7 @@ fn apply_set(
     let p_canon = canonicalize_hotkey(&next.replay)?;
     let s_canon = canonicalize_hotkey(&next.screenshot)?;
     if r_canon == p_canon || r_canon == s_canon || p_canon == s_canon {
-        return Err("Kayıt, Anlık Tekrar ve Ekran Görüntüsü kısayolları aynı tuş olamaz.".into());
+        return Err("Record, Instant Replay, and Screenshot hotkeys cannot use the same key.".into());
     }
 
     unregister_all(active);

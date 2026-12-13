@@ -91,13 +91,13 @@ impl SharedAppState {
         if let Some(m) = resolve_monitor(&self.monitors, self.settings.monitor_index) {
             self.settings.monitor_index = m.index;
         }
-        self.set_status(format!("{} ekran algılandı.", self.monitors.len()));
+        self.set_status(format!("{} display(s) detected.", self.monitors.len()));
     }
 
     fn toggle_replay(&mut self, enabled: bool) {
         let mode = self.engine.snapshot_status().mode;
         if mode == EngineMode::Recording || self.selecting_region {
-            self.set_status("Normal kayıt veya alan seçimi sürerken Anlık Tekrar değiştirilemez.");
+            self.set_status("Cannot toggle Instant Replay while recording or selecting a region.");
             return;
         }
         self.settings.replay_enabled = enabled;
@@ -106,17 +106,17 @@ impl SharedAppState {
             if let Some(mon) = self.selected_monitor() {
                 self.engine.start_replay(&self.settings, mon);
                 self.set_status(format!(
-                    "Anlık Tekrar açık (son {} sn RAM'de tutuluyor • Kaydet: {}).",
+                    "Instant Replay ON (buffering last {}s in RAM • Save: {}).",
                     self.settings.replay_duration_sec, self.settings.replay_hotkey
                 ));
             } else {
                 self.settings.replay_enabled = false;
-                self.set_status("Aktif ekran bulunamadığı için Anlık Tekrar başlatılamadı.");
+                self.set_status("Could not start Instant Replay: no active display found.");
             }
         } else {
             self.engine.stop_replay();
             self.encoder_badge.clear();
-            self.set_status("Anlık Tekrar kapatıldı (0 MB arabellek).");
+            self.set_status("Instant Replay OFF (0 MB buffer).");
         }
         self.request_repaint();
     }
@@ -127,17 +127,17 @@ impl SharedAppState {
         self.custom_duration_input = clamped.to_string();
         self.engine.set_replay_duration_sec(clamped);
         self.persist();
-        self.set_status(format!("Anlık Tekrar süresi: son {clamped} sn."));
+        self.set_status(format!("Instant Replay duration: last {clamped}s."));
     }
 
     fn save_replay_clip(&mut self) {
         let mode = self.engine.snapshot_status().mode;
         if mode != EngineMode::ReplayActive {
-            self.set_status("Önce 'Anlık Tekrarı Aç' seçeneğini etkinleştirin.");
+            self.set_status("Enable 'Instant Replay' first.");
             return;
         }
         self.set_status(format!(
-            "Son {} sn MP4 olarak kaydediliyor...",
+            "Saving last {}s as MP4...",
             self.settings.replay_duration_sec
         ));
         self.engine.save_replay(&self.settings);
@@ -219,7 +219,7 @@ fn trigger_toggle_record(core: &Arc<Mutex<SharedAppState>>) {
         let m = st.engine.snapshot_status().mode;
         if m == EngineMode::Recording {
             if let Some(mon) = st.selected_monitor() {
-                st.set_status("Kayıt durduruluyor ve MP4 tamamlanıyor...");
+                st.set_status("Stopping recording and finalizing MP4...");
                 let cfg = st.settings.clone();
                 st.engine.stop_recording(&cfg, mon);
             }
@@ -233,7 +233,7 @@ fn trigger_toggle_record(core: &Arc<Mutex<SharedAppState>>) {
         let rmode = st.settings.region_mode;
         if rmode {
             st.selecting_region = true;
-            st.set_status("Kayıt için ekrandan dikdörtgen alan seçin...");
+            st.set_status("Drag a rectangle on screen to record...");
         }
         (m, rmode, mon, cfg, st.selecting_region)
     };
@@ -241,7 +241,7 @@ fn trigger_toggle_record(core: &Arc<Mutex<SharedAppState>>) {
     let Some(monitor) = mon_opt else {
         let mut st = core.lock().unwrap();
         st.selecting_region = false;
-        st.set_status("Kayıt başlatılamadı: ekran bulunamadı.");
+        st.set_status("Could not start recording: no display found.");
         return;
     };
 
@@ -260,18 +260,18 @@ fn trigger_toggle_record(core: &Arc<Mutex<SharedAppState>>) {
                 if let Some(region) = picked {
                     let cfg = st.settings.clone();
                     st.set_status(format!(
-                        "Bölge ({}x{}) kaydediliyor...",
+                        "Recording region ({}x{})...",
                         region.width, region.height
                     ));
                     st.engine.start_recording(&cfg, monitor, Some(region));
                 } else {
-                    st.set_status("Bölge seçimi iptal edildi.");
+                    st.set_status("Region selection cancelled.");
                 }
             });
     } else {
         let mut st = core.lock().unwrap();
         st.set_status(format!(
-            "Tam ekran kaydediliyor ({}) — durdurmak için {}.",
+            "Recording full screen ({}px) — press {} to stop.",
             monitor.width, settings_snap.record_hotkey
         ));
         st.engine.start_recording(&settings_snap, monitor, None);
@@ -287,7 +287,7 @@ fn trigger_screenshot(core: &Arc<Mutex<SharedAppState>>) {
         let rmode = st.settings.region_mode;
         if rmode {
             st.selecting_region = true;
-            st.set_status("Ekran görüntüsü için alan seçin (Esc: İptal)...");
+            st.set_status("Drag a region for screenshot (Esc: Cancel)...");
         }
         (rmode, st.selected_monitor(), st.settings.clone(), false)
     };
@@ -296,7 +296,7 @@ fn trigger_screenshot(core: &Arc<Mutex<SharedAppState>>) {
     let Some(monitor) = mon_opt else {
         let mut st = core.lock().unwrap();
         st.selecting_region = false;
-        st.set_status("Ekran bulunamadı.");
+        st.set_status("No display found.");
         return;
     };
 
@@ -315,7 +315,7 @@ fn trigger_screenshot(core: &Arc<Mutex<SharedAppState>>) {
                     let cfg = st.settings.clone();
                     st.engine.take_screenshot(&cfg, monitor, Some(region));
                 } else {
-                    st.set_status("Ekran görüntüsü iptal edildi.");
+                    st.set_status("Screenshot cancelled.");
                 }
             });
     } else {
@@ -339,12 +339,12 @@ pub fn run_gui(
     let custom_duration_input = settings.replay_duration_sec.to_string();
     let mut initial_status = if settings.replay_enabled {
         format!(
-            "Anlık Tekrar aktif (son {} sn • Kaydet: {})",
+            "Instant Replay active (last {}s • Save: {})",
             settings.replay_duration_sec, settings.replay_hotkey
         )
     } else {
         format!(
-            "Hazır (0 MB Replay RAM) — Kayıt: {} • Tekrar: {} • PNG: {}",
+            "Ready (0 MB Replay RAM) — Record: {} • Replay: {} • PNG: {}",
             settings.record_hotkey, settings.replay_hotkey, settings.screenshot_hotkey
         )
     };
@@ -385,7 +385,7 @@ pub fn run_gui(
                 screenshot: settings.screenshot_hotkey.clone(),
             };
             if let Err(err) = mgr.apply_bindings(init_bindings) {
-                initial_status = format!("Kısayol uyarısı: {err}");
+                initial_status = format!("Hotkey warning: {err}");
             }
             if let Ok(mut st) = core.lock() {
                 st.hotkeys = Some(mgr);
@@ -394,7 +394,7 @@ pub fn run_gui(
         }
         Err(e) => {
             if let Ok(mut st) = core.lock() {
-                st.status_message = format!("Kısayol yöneticisi başlatılamadı: {e}");
+                st.status_message = format!("Could not start hotkey manager: {e}");
             }
         }
     }
@@ -440,14 +440,14 @@ pub fn run_gui(
                     if let Ok(mut st) = core_coord.lock() {
                         match ev {
                             EngineEvent::Status(s) => st.set_status(s),
-                            EngineEvent::Error(e) => st.set_status(format!("Hata: {e}")),
+                            EngineEvent::Error(e) => st.set_status(format!("Error: {e}")),
                             EngineEvent::EncoderActive {
                                 name,
                                 is_hardware,
                                 has_audio,
                             } => {
-                                let hw_tag = if is_hardware { "GPU" } else { "Yazılım" };
-                                let aud_tag = if has_audio { "Sesli" } else { "Sessiz" };
+                                let hw_tag = if is_hardware { "GPU" } else { "Software" };
+                                let aud_tag = if has_audio { "Audio" } else { "Muted" };
                                 st.encoder_badge = format!("{name} ({hw_tag} • {aud_tag})");
                                 st.request_repaint();
                             }
@@ -462,7 +462,7 @@ pub fn run_gui(
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("replay.mp4");
                                 st.set_status(format!(
-                                    "Tekrar kaydedildi: {fname} ({duration_sec:.1} sn • {mb:.1} MB)"
+                                    "Saved replay: {fname} ({duration_sec:.1}s • {mb:.1} MB)"
                                 ));
                             }
                             EngineEvent::RecordingSaved {
@@ -476,7 +476,7 @@ pub fn run_gui(
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("clip.mp4");
                                 st.set_status(format!(
-                                    "Kayıt kaydedildi: {fname} ({duration_sec:.1} sn • {mb:.1} MB)"
+                                    "Saved recording: {fname} ({duration_sec:.1}s • {mb:.1} MB)"
                                 ));
                             }
                             EngineEvent::ScreenshotSaved { path, width, height } => {
@@ -485,7 +485,7 @@ pub fn run_gui(
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("shot.png");
                                 st.set_status(format!(
-                                    "Ekran görüntüsü: {fname} ({width}x{height})"
+                                    "Saved screenshot: {fname} ({width}x{height})"
                                 ));
                             }
                         }
@@ -560,12 +560,12 @@ pub fn run_gui(
                 thread::sleep(Duration::from_millis(35));
             }
         })
-        .map_err(|e| format!("Koordinatör iş parçacığı başlatılamadı: {e}"))?;
+        .map_err(|e| format!("Failed to start coordinator thread: {e}"))?;
 
     // Build window icon for eframe viewport
     let viewport_icon = load_eframe_icon();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("QuickClip — Zero-Copy Ekran Kayıt & Anlık Tekrar")
+        .with_title("QuickClip — Zero-Copy Screen Recorder & Instant Replay")
         .with_inner_size([475.0, 612.0])
         .with_min_inner_size([450.0, 565.0])
         .with_resizable(true);
@@ -605,7 +605,7 @@ pub fn run_gui(
     }
     drop(tray_icon);
 
-    run_res.map_err(|e| format!("Uygulama arayüzü hatası: {e}"))
+    run_res.map_err(|e| format!("UI runtime error: {e}"))
 }
 
 struct QuickClipEguiApp {
@@ -686,17 +686,17 @@ impl eframe::App for QuickClipEguiApp {
                     ui.horizontal(|ui| {
                         let (badge_txt, badge_bg, badge_fg) = match eng_status.mode {
                             EngineMode::Idle => (
-                                "BOŞTA",
+                                "IDLE",
                                 Color32::from_rgb(51, 65, 85),
                                 Color32::from_rgb(203, 213, 225),
                             ),
                             EngineMode::ReplayActive => (
-                                "ANLIK TEKRAR AKTİF",
+                                "REPLAY ACTIVE",
                                 Color32::from_rgb(6, 95, 70),
                                 Color32::from_rgb(209, 250, 229),
                             ),
                             EngineMode::Recording => (
-                                "KAYITTA",
+                                "RECORDING",
                                 Color32::from_rgb(153, 27, 27),
                                 Color32::from_rgb(254, 226, 226),
                             ),
@@ -729,7 +729,7 @@ impl eframe::App for QuickClipEguiApp {
                                     / (1024.0 * 1024.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "{mb:.1} MB • {:.0}/{} sn",
+                                        "{mb:.1} MB • {:.0}/{}s",
                                         eng_status.replay_stats.span_sec,
                                         settings.replay_duration_sec
                                     ))
@@ -751,7 +751,7 @@ impl eframe::App for QuickClipEguiApp {
 
                     if !encoder_badge.is_empty() {
                         ui.label(
-                            RichText::new(format!("Motor: {encoder_badge}"))
+                            RichText::new(format!("Engine: {encoder_badge}"))
                                 .size(11.5)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
@@ -766,7 +766,7 @@ impl eframe::App for QuickClipEguiApp {
                             if ui
                                 .checkbox(
                                     &mut rep_on,
-                                    RichText::new("Anlık Tekrarı Aç (Son Dakikaları Yakala)")
+                                    RichText::new("Enable Instant Replay (Capture Last Minutes)")
                                         .strong()
                                         .size(13.5),
                                 )
@@ -782,7 +782,7 @@ impl eframe::App for QuickClipEguiApp {
                     if !settings.replay_enabled {
                         ui.label(
                             RichText::new(
-                                "Kapalı: Arka planda GPU/RAM kullanılmaz (sadece kayıt ve ekran görüntüsü modu).",
+                                "Off: Zero background GPU/RAM usage (manual recording & screenshot mode only).",
                             )
                             .size(11.5)
                             .color(Color32::from_rgb(148, 163, 184)),
@@ -792,13 +792,13 @@ impl eframe::App for QuickClipEguiApp {
                     // Duration selector row (presets + custom seconds)
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("Süre:")
+                            RichText::new("Duration:")
                                 .size(12.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
                         for &sec in REPLAY_PRESET_DURATIONS {
                             let selected = settings.replay_duration_sec == sec;
-                            let btn = egui::Button::new(format!("{sec} sn"))
+                            let btn = egui::Button::new(format!("{sec}s"))
                                 .selected(selected)
                                 .corner_radius(CornerRadius::same(5));
                             if ui.add(btn).clicked() {
@@ -811,7 +811,7 @@ impl eframe::App for QuickClipEguiApp {
                         let mut dur_buf = custom_dur_input;
                         let edit = egui::TextEdit::singleline(&mut dur_buf)
                             .desired_width(40.0)
-                            .hint_text("sn");
+                            .hint_text("sec");
                         let resp = ui.add(edit);
                         if resp.changed() {
                             if let Ok(mut st) = self.core.lock() {
@@ -820,7 +820,7 @@ impl eframe::App for QuickClipEguiApp {
                         }
                         let enter_pressed =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if ui.small_button("Ayarla").clicked() || enter_pressed {
+                        if ui.small_button("Apply").clicked() || enter_pressed {
                             if let Ok(val) = dur_buf.trim().parse::<u32>() {
                                 if let Ok(mut st) = self.core.lock() {
                                     st.set_replay_duration(val);
@@ -832,7 +832,7 @@ impl eframe::App for QuickClipEguiApp {
                     // Save Replay button + hotkey
                     ui.horizontal(|ui| {
                         let save_btn = egui::Button::new(
-                            RichText::new(format!("Son {} sn Kaydet", settings.replay_duration_sec))
+                            RichText::new(format!("Save Last {}s", settings.replay_duration_sec))
                                 .strong()
                                 .size(13.0)
                                 .color(Color32::WHITE),
@@ -865,11 +865,11 @@ impl eframe::App for QuickClipEguiApp {
                 card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let rec_label = if is_recording {
-                            "Kaydı Durdur"
+                            "Stop Recording"
                         } else if settings.region_mode {
-                            "Alan Seç & Kaydet (Video)"
+                            "Select Region & Record (Video)"
                         } else {
-                            "Kaydı Başlat"
+                            "Start Recording"
                         };
                         let rec_fill = if is_recording {
                             Color32::from_rgb(220, 38, 38)
@@ -901,9 +901,9 @@ impl eframe::App for QuickClipEguiApp {
 
                     ui.horizontal(|ui| {
                         let shot_label = if settings.region_mode {
-                            "Alan Seç & Ekran Görüntüsü (PNG)"
+                            "Select Region & Screenshot (PNG)"
                         } else {
-                            "Ekran Görüntüsü Al (PNG)"
+                            "Take Screenshot (PNG)"
                         };
                         let shot_btn = egui::Button::new(
                             RichText::new(shot_label).strong().size(12.5),
@@ -931,13 +931,13 @@ impl eframe::App for QuickClipEguiApp {
                     // Monitor row
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Ekran:")
+                            RichText::new("Display:")
                                 .size(12.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
                         let cur_label = resolve_monitor(&monitors, settings.monitor_index)
                             .map(|m| m.label())
-                            .unwrap_or_else(|| "Ekran 1".into());
+                            .unwrap_or_else(|| "Display 1".into());
 
                         ui.add_enabled_ui(can_edit_pipeline, |ui| {
                             egui::ComboBox::from_id_salt("monitor_combo")
@@ -957,7 +957,7 @@ impl eframe::App for QuickClipEguiApp {
                                                 st.persist();
                                                 st.restart_replay_if_active();
                                                 st.set_status(format!(
-                                                    "Hedef ekran: {}",
+                                                    "Target display: {}",
                                                     mon.label()
                                                 ));
                                             }
@@ -965,7 +965,7 @@ impl eframe::App for QuickClipEguiApp {
                                     }
                                 });
 
-                            if ui.button("↻").on_hover_text("Ekranları yenile").clicked() {
+                            if ui.button("↻").on_hover_text("Refresh displays").clicked() {
                                 if let Ok(mut st) = self.core.lock() {
                                     st.refresh_monitors();
                                 }
@@ -976,30 +976,30 @@ impl eframe::App for QuickClipEguiApp {
                     // Capture mode row
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Mod:")
+                            RichText::new("Mode:")
                                 .size(12.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
                         ui.add_enabled_ui(can_edit_pipeline, |ui| {
                             if ui
-                                .selectable_label(!settings.region_mode, "Tam Ekran")
+                                .selectable_label(!settings.region_mode, "Full Screen")
                                 .clicked()
                             {
                                 if let Ok(mut st) = self.core.lock() {
                                     st.settings.region_mode = false;
                                     st.persist();
-                                    st.set_status("Mod: Tam Ekran");
+                                    st.set_status("Mode: Full Screen");
                                 }
                             }
                             if ui
-                                .selectable_label(settings.region_mode, "Bölge Seç")
+                                .selectable_label(settings.region_mode, "Select Region")
                                 .clicked()
                             {
                                 if let Ok(mut st) = self.core.lock() {
                                     st.settings.region_mode = true;
                                     st.persist();
                                     st.set_status(
-                                        "Mod: Bölge Seç (kayıt/ekran görüntüsü başlatınca alan seçersiniz)",
+                                        "Mode: Select Region (drag area when recording or screenshotting)",
                                     );
                                 }
                             }
@@ -1009,7 +1009,7 @@ impl eframe::App for QuickClipEguiApp {
                     // FPS & Bitrate row
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Kalite:")
+                            RichText::new("Quality:")
                                 .size(12.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
@@ -1047,7 +1047,7 @@ impl eframe::App for QuickClipEguiApp {
                         let mut aud = settings.capture_audio;
                         ui.add_enabled_ui(can_edit_pipeline, |ui| {
                             if ui
-                                .checkbox(&mut aud, "Sistem Sesini Kaydet (WASAPI)")
+                                .checkbox(&mut aud, "Record System Audio (WASAPI)")
                                 .changed()
                             {
                                 if let Ok(mut st) = self.core.lock() {
@@ -1055,24 +1055,24 @@ impl eframe::App for QuickClipEguiApp {
                                     st.persist();
                                     st.restart_replay_if_active();
                                     st.set_status(if aud {
-                                        "Sistem sesi kaydı açıldı."
+                                        "System audio capture enabled."
                                     } else {
-                                        "Sistem sesi kaydı kapatıldı."
+                                        "System audio capture disabled."
                                     });
                                 }
                             }
                         });
 
                         let mut cur = settings.capture_cursor;
-                        if ui.checkbox(&mut cur, "İmleci Kaydet").changed() {
+                        if ui.checkbox(&mut cur, "Record Cursor").changed() {
                             if let Ok(mut st) = self.core.lock() {
                                 st.settings.capture_cursor = cur;
                                 st.engine.set_capture_cursor(cur);
                                 st.persist();
                                 st.set_status(if cur {
-                                    "Fare imleci kaydı açıldı."
+                                    "Mouse cursor capture enabled."
                                 } else {
-                                    "Fare imleci kaydı kapatıldı."
+                                    "Mouse cursor capture disabled."
                                 });
                             }
                         }
@@ -1081,15 +1081,15 @@ impl eframe::App for QuickClipEguiApp {
                     // Windows startup checkbox
                     ui.horizontal(|ui| {
                         let mut start_win = startup_enabled;
-                        if ui.checkbox(&mut start_win, "Windows ile Başlat").changed() {
+                        if ui.checkbox(&mut start_win, "Run at Windows Startup").changed() {
                             if let Ok(mut st) = self.core.lock() {
                                 match set_run_at_startup(start_win) {
                                     Ok(()) => {
                                         st.startup_enabled = start_win;
                                         st.set_status(if start_win {
-                                            "Windows ile otomatik başlatma açıldı."
+                                            "Windows startup enabled."
                                         } else {
-                                            "Windows ile otomatik başlatma kapatıldı."
+                                            "Windows startup disabled."
                                         });
                                     }
                                     Err(e) => st.set_status(e),
@@ -1101,7 +1101,7 @@ impl eframe::App for QuickClipEguiApp {
                     // Output directory row
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Klasör:")
+                            RichText::new("Folder:")
                                 .size(12.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
@@ -1111,12 +1111,12 @@ impl eframe::App for QuickClipEguiApp {
                                 .color(Color32::from_rgb(203, 213, 225)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Aç").clicked() {
+                            if ui.small_button("Open").clicked() {
                                 let p = settings.output_path();
                                 let _ = std::fs::create_dir_all(&p);
                                 open_folder_in_explorer(&p);
                             }
-                            if ui.small_button("Seç").clicked() {
+                            if ui.small_button("Browse").clicked() {
                                 if let Some(chosen) = rfd::FileDialog::new()
                                     .set_directory(settings.output_path())
                                     .pick_folder()
@@ -1125,7 +1125,7 @@ impl eframe::App for QuickClipEguiApp {
                                         let dir_str = chosen.to_string_lossy().into_owned();
                                         st.settings.output_dir = dir_str.clone();
                                         st.persist();
-                                        st.set_status(format!("Kayıt klasörü: {dir_str}"));
+                                        st.set_status(format!("Output folder: {dir_str}"));
                                     }
                                 }
                             }
@@ -1142,12 +1142,12 @@ impl eframe::App for QuickClipEguiApp {
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Çıkış").clicked() {
+                            if ui.button("Quit").clicked() {
                                 if let Ok(mut st) = self.core.lock() {
                                     st.perform_shutdown();
                                 }
                             }
-                            if self.has_tray && ui.button("Tepsiye Küçült").clicked() {
+                            if self.has_tray && ui.button("Minimize to Tray").clicked() {
                                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                                 if let Ok(mut st) = self.core.lock() {
                                     st.window_visible = false;
@@ -1163,7 +1163,7 @@ impl eframe::App for QuickClipEguiApp {
 impl QuickClipEguiApp {
     fn hotkey_badge_ui(&mut self, ui: &mut egui::Ui, slot: EditingHotkeySlot, current: &str) {
         let is_editing = self.editing_hotkey == Some(slot);
-        let btn_lbl = if is_editing { "Tuşa basın..." } else { "Değiştir" };
+        let btn_lbl = if is_editing { "Press a key..." } else { "Change" };
         let edit_btn = egui::Button::new(RichText::new(btn_lbl).size(11.0))
             .selected(is_editing)
             .corner_radius(CornerRadius::same(4));
@@ -1173,7 +1173,7 @@ impl QuickClipEguiApp {
             } else {
                 self.editing_hotkey = Some(slot);
                 if let Ok(mut st) = self.core.lock() {
-                    st.set_status("Yeni kısayol tuşuna basın (Esc: İptal)...");
+                    st.set_status("Press a new hotkey (Esc: Cancel)...");
                 }
             }
         }
@@ -1236,7 +1236,7 @@ impl QuickClipEguiApp {
         if cancelled {
             self.editing_hotkey = None;
             if let Ok(mut st) = self.core.lock() {
-                st.set_status("Kısayol değişikliği iptal edildi.");
+                st.set_status("Hotkey change cancelled.");
             }
             return;
         }
@@ -1255,7 +1255,7 @@ impl QuickClipEguiApp {
                     EditingHotkeySlot::Screenshot => next.screenshot = new_hk.clone(),
                 }
                 match st.apply_hotkeys(next) {
-                    Ok(()) => st.set_status(format!("Kısayol güncellendi: {new_hk}")),
+                    Ok(()) => st.set_status(format!("Hotkey updated: {new_hk}")),
                     Err(e) => st.set_status(e),
                 }
             }
@@ -1422,12 +1422,12 @@ fn create_tray_icon() -> (Option<TrayIcon>, Option<TrayMenuIds>) {
     };
 
     let menu = Menu::new();
-    let show_item = MenuItem::new("Pencereyi Göster", true, None);
-    let save_rep_item = MenuItem::new("Son Anları Kaydet (Replay)", true, None);
-    let toggle_rep_item = MenuItem::new("Anlık Tekrarı Aç / Kapat", true, None);
-    let toggle_rec_item = MenuItem::new("Kaydı Başlat / Durdur", true, None);
-    let shot_item = MenuItem::new("Ekran Görüntüsü (PNG)", true, None);
-    let quit_item = MenuItem::new("Çıkış", true, None);
+    let show_item = MenuItem::new("Show Window", true, None);
+    let save_rep_item = MenuItem::new("Save Last Moments (Replay)", true, None);
+    let toggle_rep_item = MenuItem::new("Toggle Instant Replay", true, None);
+    let toggle_rec_item = MenuItem::new("Start / Stop Recording", true, None);
+    let shot_item = MenuItem::new("Take Screenshot (PNG)", true, None);
+    let quit_item = MenuItem::new("Quit", true, None);
 
     let ids = TrayMenuIds {
         show: show_item.id().clone(),

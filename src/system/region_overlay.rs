@@ -126,7 +126,7 @@ unsafe fn paint_overlay(hwnd: HWND) {
     let _ = DeleteObject(pill_border);
 
     SetTextColor(mem_dc, COLORREF(0x00FAF8F0));
-    let mut hint: Vec<u16> = "Sürükleyip alan seçin  •  Esc / Sağ Tık: İptal"
+    let mut hint: Vec<u16> = "Drag to select region  •  Esc / Right-Click: Cancel"
         .encode_utf16()
         .collect();
     let mut hint_rect = banner_rect;
@@ -355,7 +355,7 @@ pub fn select_region_interactive(monitor: MonitorInfo) -> Option<CaptureRegion> 
                 });
             });
 
-            let title = HSTRING::from("QuickClip Alan Seçimi");
+            let title = HSTRING::from("QuickClip Region Selection");
             let Ok(hwnd) = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(class_w.as_ptr()),
